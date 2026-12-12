@@ -19,6 +19,8 @@ XMLS = [
     ROOT / "protocol" / "pointer-constraints-unstable-v1.xml",
     ROOT / "protocol" / "presentation-time.xml",
     ROOT / "protocol" / "wland-external-buffer-v1.xml",
+    ROOT / "protocol" / "ext-data-control-v1.xml",
+    ROOT / "protocol" / "wlr-data-control-unstable-v1.xml",
 ]
 OUT = ROOT / "core" / "src" / "protocol_gen.zig"
 
@@ -97,6 +99,7 @@ lines += [
     "};",
     "",
     "pub fn find(name: []const u8) ?*const Interface {",
+    "    @setEvalBranchQuota(10_000);",
     "    for (&interfaces) |*iface| {",
     "        if (std.mem.eql(u8, iface.name, name)) return iface;",
     "    }",

@@ -34,7 +34,8 @@ wayland app ──unix socket──► relay ──link (WS | stream)──► e
   1, wp_viewporter 1, wp_fractional_scale_manager_v1 1,
   zwp_text_input_manager_v3 1, zwp_primary_selection_device_manager_v1 1,
   zwp_relative_pointer_manager_v1 1, zwp_pointer_constraints_v1 1,
-  wp_presentation 3;
+  wp_presentation 3, ext_data_control_manager_v1 1,
+  zwlr_data_control_manager_v1 2;
   zwp_linux_dmabuf_v1 4 only when the relay has a dmabuf backend (`wlandr
   --dmabuf`, announced by the FEATURE frame first on the link).
 - New protocol work, in order: (1) FD RULE check of the XML, version by
@@ -512,7 +513,7 @@ of it is final — reopen an item when its reason no longer holds or a better
 approach shows up.
 
 - **Not advertised (FD RULE)**: drm-lease, drm-syncobj (explicit sync:
-  timeline fds), security-context, ext-data-control, color-management (ICC
+  timeline fds), security-context, color-management (ICC
   fds) — the relay doesn't handle their fds. wl_drm (legacy Mesa) isn't
   needed: Mesa 26 has no wl_drm client code at all, it finds its device
   through dmabuf v4 feedback.

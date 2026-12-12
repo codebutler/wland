@@ -15,7 +15,7 @@ import { createView, watchOutput, type OutputControl, type OutputWatch, type Vie
 import { createInput, type Input } from './input.ts';
 import { createWindowManager, type WindowManager } from './wm.ts';
 import type { InteractiveEvent, PointerPress } from './wm.ts';
-import { createClipboardBridge, type ClipboardBridge } from './clipboard.ts';
+import { createClipboardBridge, type ClipboardBridge, type ClipboardWritePolicy } from './clipboard.ts';
 import { createDndBridge, type DndBridge, type DropFilesHook } from './dnd.ts';
 import { reconnecting } from './link-ws.ts';
 
@@ -103,8 +103,10 @@ export interface WlandOptions {
    *  text to the focused app. It never reads the page clipboard outside a
    *  paste unless the browser already granted clipboard-read. Default true;
    *  false: the Wayland clipboard stays inside the desktop (and the copy /
-   *  paste chords go to the apps as plain keys). */
-  clipboard?: boolean;
+   *  paste chords go to the apps as plain keys). Pass `{ writePolicy,
+   *  maxBytes }` to configure how guest selections (including data-control
+   *  writes) bridge to the page clipboard. */
+  clipboard?: boolean | { writePolicy?: ClipboardWritePolicy; maxBytes?: number };
   /** Bridge HTML drag-and-drop into the desktop (lib/dnd.ts): text, HTML,
    *  a link or files dragged from the page, another tab or the OS onto a
    *  window are dropped into that app as a Wayland drag (text/plain as the
@@ -302,7 +304,10 @@ export async function createWland(options: WlandOptions): Promise<Wland> {
         if (ev.type === 'open' && !raf && !disposed) raf = requestAnimationFrame(frame);
       },
     });
-    if (options.clipboard !== false) clip = createClipboardBridge({ engine, container, log });
+    if (options.clipboard !== false) {
+      const o = typeof options.clipboard === 'object' && options.clipboard ? options.clipboard : {};
+      clip = createClipboardBridge({ engine, container, log, writePolicy: o.writePolicy, maxBytes: o.maxBytes });
+    }
     input = createInput({ engine, view, container, onFocusChange: options.onFocusChange || onWindowsChange, clipboard: clip?.hooks,
       autoFocus: options.autoFocus });
     wm = createWindowManager({ engine, view, input, container, log,

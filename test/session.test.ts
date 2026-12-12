@@ -390,6 +390,16 @@ test('clipboard: set_selection packs entries, read_selection is answered by EVEN
   link.cb!.onMessage(msg(event(11, u32(id, 0), bytes('pasted'))));
   assert.deepEqual(await read, enc.encode('pasted'));
   assert.ok(events.some((e) => e.type === 'selection' && e.conn === 7));
+
+  // EVENT 10 with trailing data-control source flag (1) marks dataControl: true; 0 or absent keeps it off
+  events.length = 0;
+  link.cb!.onMessage(msg(event(10, u32(8), bytes('text/plain\0image/png'), u32(1))));
+  assert.deepEqual(events, [{ type: 'selection', conn: 8, mimes: ['text/plain', 'image/png'], dataControl: true }]);
+  assert.deepEqual(engine.selection(), { conn: 8, mimes: ['text/plain', 'image/png'], dataControl: true });
+  events.length = 0;
+  link.cb!.onMessage(msg(event(10, u32(7), bytes('text/plain'), u32(0))));
+  assert.deepEqual(events, [{ type: 'selection', conn: 7, mimes: ['text/plain'] }]);
+  assert.deepEqual(engine.selection(), { conn: 7, mimes: ['text/plain'] });
 });
 
 test('the embedder\'s own drag: drag_begin is CALL 39 (mimes NUL-separated, actions), drag_data CALL 40 (set_selection\'s packing), motion/drop the drag CALLs; EVENT 20 is drag-action, dragAction() follows it until the link goes', async () => {

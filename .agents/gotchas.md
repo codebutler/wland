@@ -357,16 +357,17 @@ with it. New findings go in the matching section.
   state). A link message packs multiple self-delimiting frames; their order is
   significant.
 - **Server-allocated ids (≥ 0xff000000) are one contiguous space, counting up**,
-  shared by wl_data_offer (clipboard + dnd) and zwp_primary_selection_offer_v1.
+  shared by wl_data_offer (clipboard + dnd), zwp_primary_selection_offer_v1,
+  ext_data_control_offer_v1, and zwlr_data_control_offer_v1.
   libwayland uses `id − 0xff000000` as a dense array index ("not a valid new
   object id"), so the type can't be encoded in the id (a partition was built
-  and failed). The engine sends a SRVOBJ frame (0x06) per primary offer, in the
-  same burst before the `data_offer` event; the relay intercepts
-  primary_offer.receive (opcode 0) on flagged ids, data_offer.receive (opcode 1)
-  on the rest. A third server-allocated type needs a SRVOBJ kind too —
-  unless it has no fd-carrying request: the dmabuf `create` wl_buffer (a
-  third type, same counter) only needs the relay to know its id, which
-  DMABUF_CREATED carries.
+  and failed). The engine sends a SRVOBJ frame (0x06, kind 1) per primary or
+  data-control offer, in the same burst before the `data_offer` event; the relay
+  intercepts `receive` (opcode 0) and cleans up on `destroy` (opcode 1) for
+  flagged ids, and watches wl_data_offer.receive (opcode 1) on the rest. Any
+  other server-allocated type needs a SRVOBJ kind too —
+  unless it has no fd-carrying request: the dmabuf `create` wl_buffer (same
+  counter) only needs the relay to know its id, which DMABUF_CREATED carries.
 - **Every pipe token is answered**: a `receive` the core can't route (the
   offer's source was destroyed — `orphanOffers` zeroes it, since the client may
   reuse the id — or its conn is gone) goes back as an FDMSG pipe with no wire

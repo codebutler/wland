@@ -255,8 +255,11 @@ pub fn writeFormatEntry(out: *[DmabufFeature.entry_len]u8, format: u32, modifier
     std.mem.writeInt(u64, out[8..16], modifier, .little);
 }
 
-/// SRVOBJ kind — the type of a server-allocated object id. Only primary offers
-/// are announced (unregistered server ids default to wl_data_offer).
+/// SRVOBJ kind — the type of a server-allocated object id. `primary_offer` (1)
+/// marks offers whose `receive` request is opcode 0 and `destroy` is opcode 1
+/// (`zwp_primary_selection_offer_v1`, `ext_data_control_offer_v1`,
+/// `zwlr_data_control_offer_v1`). Unregistered server ids default to
+/// `wl_data_offer` (`receive` opcode 1).
 pub const SrvObjKind = enum(u32) { primary_offer = 1 };
 
 // ---------------------------------------------------------------------------

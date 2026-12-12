@@ -1295,6 +1295,109 @@ test "clipboard bridge: the engine reads a client's selection through a relay pi
     try std.testing.expectEqual(@as(usize, 0), linux.read(fds2[0], &got, got.len));
 }
 
+test "data-control through the relay: zwlr and ext clients transfer text and image/png over real pipes with no focused surface, interop with wl_data_device and host selection, SRVOBJ cleaned on destroy" {
+    var loop: Loop = undefined;
+    try loop.start(std.testing.allocator, .{});
+    defer loop.stop();
+
+    const readAll = struct {
+        fn run(fd: i32, out: []u8) ![]const u8 {
+            var n: usize = 0;
+            while (n < out.len) {
+                try harness.waitReadable(fd);
+                const rc = linux.read(fd, out[n..].ptr, out.len - n);
+                try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+                if (rc == 0) break;
+                n += rc;
+            }
+            return out[0..n];
+        }
+    }.run;
+
+    // conn 1: zwlr_data_control v2 client with NO surface and NO focus
+    const c1 = try loop.connect();
+    const reg1 = c1.newId();
+    try c1.send(1, comptime op("wl_display", .request, "get_registry"), &.{.{ .new_id = reg1 }});
+    try loop.roundtrip(c1);
+    const seat1 = try bind(c1, reg1, "wl_seat", 5);
+    const wlr_mgr = try bind(c1, reg1, "zwlr_data_control_manager_v1", 2);
+    const wlr_dev = c1.newId();
+    try c1.send(wlr_mgr, comptime op("zwlr_data_control_manager_v1", .request, "get_data_device"), &.{ .{ .new_id = wlr_dev }, .{ .object = seat1 } });
+    const wlr_src = c1.newId();
+    try c1.send(wlr_mgr, comptime op("zwlr_data_control_manager_v1", .request, "create_data_source"), &.{.{ .new_id = wlr_src }});
+    try c1.send(wlr_src, comptime op("zwlr_data_control_source_v1", .request, "offer"), &.{.{ .string = "text/plain" }});
+    try c1.send(wlr_src, comptime op("zwlr_data_control_source_v1", .request, "offer"), &.{.{ .string = "image/png" }});
+    try c1.send(wlr_dev, comptime op("zwlr_data_control_device_v1", .request, "set_selection"), &.{.{ .object = wlr_src }});
+    try loop.roundtrip(c1);
+
+    // conn 2: ext_data_control v1 client with NO surface and NO focus — receives offer immediately on get_data_device
+    const c2 = try loop.connect();
+    const reg2 = c2.newId();
+    try c2.send(1, comptime op("wl_display", .request, "get_registry"), &.{.{ .new_id = reg2 }});
+    try loop.roundtrip(c2);
+    const seat2 = try bind(c2, reg2, "wl_seat", 5);
+    const ext_mgr = try bind(c2, reg2, "ext_data_control_manager_v1", 1);
+    const ext_dev = c2.newId();
+    try c2.send(ext_mgr, comptime op("ext_data_control_manager_v1", .request, "get_data_device"), &.{ .{ .new_id = ext_dev }, .{ .object = seat2 } });
+    try loop.roundtrip(c2);
+    const sel_ev = c2.last(ext_dev, comptime op("ext_data_control_device_v1", .event, "selection")) orelse return error.NoSelection;
+    const ext_offer = std.mem.readInt(u32, sel_ev.body[0..4], .little);
+    try std.testing.expect(ext_offer >= core.objects.server_id_base);
+
+    // Transfer binary PNG over real OS pipe from conn 1 (wlr) → conn 2 (ext)
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x01\x02\x03";
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&fds, .{ .CLOEXEC = true }));
+    defer _ = linux.close(fds[0]);
+    try c2.sendFd(ext_offer, comptime op("ext_data_control_offer_v1", .request, "receive"), &.{ .{ .string = "image/png" }, .fd }, fds[1]);
+    _ = linux.close(fds[1]);
+    try loop.roundtrip(c2);
+    // conn 1 receives zwlr_data_control_source_v1.send (opcode 0) with the pipe write end
+    const SendCtx = struct { c: *Client, src: u32 };
+    try loop.until(SendCtx{ .c = c1, .src = wlr_src }, struct {
+        fn pred(x: SendCtx) bool {
+            return x.c.count(x.src, comptime op("zwlr_data_control_source_v1", .event, "send")) > 0;
+        }
+    }.pred);
+    const send_fd = c1.fds.pop() orelse return error.NoFd;
+    _ = linux.write(send_fd, png_bytes.ptr, png_bytes.len);
+    _ = linux.close(send_fd);
+    var buf_out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(png_bytes, try readAll(fds[0], &buf_out));
+
+    // Destroying ext_offer drops its SRVOBJ registration in relay.primary_offers
+    try c2.send(ext_offer, comptime op("ext_data_control_offer_v1", .request, "destroy"), &.{});
+    try loop.roundtrip(c2);
+    loop.relay.mutex.lockUncancelable(loop.relay.io);
+    const still_flagged = loop.relay.primary_offers.contains((@as(u64, 2) << 32) | ext_offer);
+    loop.relay.mutex.unlock(loop.relay.io);
+    try std.testing.expect(!still_flagged);
+
+    // Host sets own selection (with NO focused window) → conn 1 gets cancelled, conn 2 receives and reads bytes over pipe!
+    var pack: [64]u8 = undefined;
+    const mime = "text/plain";
+    const text = "host-without-focus";
+    std.mem.writeInt(u32, pack[0..4], mime.len, .little);
+    @memcpy(pack[4..][0..mime.len], mime);
+    std.mem.writeInt(u32, pack[4 + mime.len ..][0..4], text.len, .little);
+    @memcpy(pack[8 + mime.len ..][0..text.len], text);
+    try loop.engine.comp.setOwnSelection(pack[0 .. 8 + mime.len + text.len]);
+    try loop.engine.flush();
+    try loop.roundtrip(c1);
+    try loop.roundtrip(c2);
+    try std.testing.expectEqual(@as(usize, 1), c1.count(wlr_src, comptime op("zwlr_data_control_source_v1", .event, "cancelled")));
+    const sel_ev2 = c2.last(ext_dev, comptime op("ext_data_control_device_v1", .event, "selection")) orelse return error.NoSelection;
+    const ext_offer2 = std.mem.readInt(u32, sel_ev2.body[0..4], .little);
+    try std.testing.expect(ext_offer2 > ext_offer);
+    var fds2: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.pipe2(&fds2, .{ .CLOEXEC = true }));
+    defer _ = linux.close(fds2[0]);
+    try c2.sendFd(ext_offer2, comptime op("ext_data_control_offer_v1", .request, "receive"), &.{ .{ .string = mime }, .fd }, fds2[1]);
+    _ = linux.close(fds2[1]);
+    try loop.roundtrip(c2);
+    try std.testing.expectEqualStrings(text, try readAll(fds2[0], &buf_out));
+}
+
 test "clipboard bridge: EOF completes a read even after its source hung up (wl-copy --paste-once: a child writes, the parent has left)" {
     var loop: Loop = undefined;
     try loop.start(std.testing.allocator, .{});

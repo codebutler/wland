@@ -656,7 +656,7 @@ pub const Session = struct {
         self.endEvent(.drag_action);
     }
 
-    fn evSelection(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8) void {
+    fn evSelection(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8, source: u32) void {
         const self = of(ctx);
         const w = self.beginEvent() orelse return;
         self.selection_events +%= 1;
@@ -668,6 +668,7 @@ pub const Session = struct {
             if (i > 0) self.args.append(self.gpa, 0) catch return;
             self.args.appendSlice(self.gpa, m) catch return;
         }
+        w.u32_(source) catch return;
         self.endEvent(.selection);
     }
 

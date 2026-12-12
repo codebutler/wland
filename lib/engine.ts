@@ -641,10 +641,12 @@ export interface Engine {
    *  on. */
   dragAction(): number;
 
-  // --- clipboard (wl_data_device selection; not the primary) ---
+  // --- clipboard (wl_data_device & data-control selection; not the primary) ---
   /** The clipboard selection now: its owner (0 = the embedder's own, or
-   *  none) and the mime types it offers ([] = empty). See SelectionEvent. */
-  selection(): { conn: number; mimes: string[] };
+   *  none) and the mime types it offers ([] = empty). `dataControl` is true
+   *  when set or cleared via a data-control protocol (`ext-data-control-v1` /
+   *  `wlr-data-control-unstable-v1`). See SelectionEvent. */
+  selection(): { conn: number; mimes: string[]; dataControl?: boolean };
   /** Whether this link's relay bridges the clipboard for the embedder
    *  (its FEATURE selection_cache): true — setSelection and readSelection
    *  work; false — a relay that predates it (wlandr 0.1.0): setSelection
@@ -666,9 +668,10 @@ export interface Engine {
   externalBuffers(): boolean | null;
   /** Make the clipboard selection the embedder's own (the page's
    *  clipboard, say): it replaces an app's selection (that source is
-   *  cancelled) and, like any selection, reaches only the keyboard-focused
-   *  client, which reads it through the relay (the core keeps the bytes and
-   *  answers each receive; the relay writes them into the app's pipe).
+   *  cancelled) and reaches the keyboard-focused client's wl_data_device as
+   *  well as any active data-control devices (e.g. wl-paste without focus),
+   *  which read it through the relay (the core keeps the bytes and answers
+   *  each receive; the relay writes them into the app's pipe).
    *  Keys are mime types; a string is stored UTF-8, and the same value
    *  (string or Uint8Array) under several types is kept once.
    *  `null` clears the selection if it is still the embedder's own (never an
@@ -857,9 +860,12 @@ export interface DisconnectEvent { type: 'disconnect'; conn: number }
  *  `mimes`: the types it offers ([] = the clipboard is empty). An app's
  *  `conn` with no `mimes` is that app clearing it (set_selection(null));
  *  `conn` 0 with none: its owner went (source destroyed, app gone, link
- *  closed) or the embedder cleared its own. Read the data with
+ *  closed) or the embedder cleared its own. `dataControl`: true when the
+ *  selection was set or cleared via a data-control protocol
+ *  (`ext_data_control_device_v1` / `zwlr_data_control_device_v1`, which
+ *  requires no keyboard focus); absent otherwise. Read the data with
  *  readSelection. Not the primary selection. */
-export interface SelectionEvent { type: 'selection'; conn: number; mimes: string[] }
+export interface SelectionEvent { type: 'selection'; conn: number; mimes: string[]; dataControl?: boolean }
 export interface TitleEvent { type: 'title'; conn: number; surface: number; title: string }
 /** xdg_toplevel.set_app_id: the app the toplevel belongs to (by convention
  *  its .desktop file's basename, e.g. 'org.gnome.Nautilus'; foot says
@@ -1214,7 +1220,7 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
   const touchConns = new Set<number>(); // conns with a wl_touch ('touch-bound')
   // the clipboard selection as the core last reported it, and the bytes of
   // the embedder's own (setSelection) while it is the selection
-  let selection: { conn: number; mimes: string[] } = { conn: 0, mimes: [] };
+  let selection: { conn: number; mimes: string[]; dataControl?: boolean } = { conn: 0, mimes: [] };
   let ownSelection: Map<string, Uint8Array> | null = null;
   // the embedder's own drag's action as the core last told it (dragAction)
   let dragAct = 0;
@@ -1415,12 +1421,15 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
           case 9: emit({ type: 'minimize', conn, surface, minimized: false }); break;
         }
       },
-      js_selection: (conn, ptr, len) => {
+      js_selection: (conn, ptr, len, source = 0) => {
         conn >>>= 0;
+        const dataControl = (source >>> 0) === 1;
         const mimes = len ? str(ptr, len).split('\0') : [];
         if (conn !== 0 || !mimes.length) ownSelection = null; // an app's now, or cleared
-        selection = { conn, mimes };
-        emit({ type: 'selection', conn, mimes: [...mimes] });
+        selection = dataControl ? { conn, mimes, dataControl: true } : { conn, mimes };
+        emit(dataControl
+          ? { type: 'selection', conn, mimes: [...mimes], dataControl: true }
+          : { type: 'selection', conn, mimes: [...mimes] });
       },
       js_selection_data: (id, status, ptr, len) => {
         const rd = selectionReads.get(id >>> 0);
@@ -2292,7 +2301,9 @@ export async function createEngine(options: EngineOptions): Promise<Engine> {
     dragCancel: call(() => ex.wland_drag_cancel(), true),
 
     // clipboard
-    selection: () => ({ conn: selection.conn, mimes: [...selection.mimes] }),
+    selection: () => (selection.dataControl
+      ? { conn: selection.conn, mimes: [...selection.mimes], dataControl: true }
+      : { conn: selection.conn, mimes: [...selection.mimes] }),
     selectionBridged: () => bridged(),
     externalBuffers: () => (live ? extBuffers : null),
     session: () => (live && session ? { id: session.id } : null),
