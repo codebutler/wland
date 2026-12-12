@@ -250,8 +250,9 @@ export function createRemoteCore(options: RemoteCoreOptions): CoreExports {
       case 9: { const conn = a.u32(), surface = a.u32(); return env.js_pointer_lock(conn, surface); }
       case 10: {
         const conn = a.u32(), mimes = a.data();
+        const source = a.at < a.end ? a.u32() : 0;
         selection = { conn, mimes: mimes.length ? dec.decode(mimes).split('\0') : [] };
-        return inWasm(mimes, (p, n) => env.js_selection(conn, p, n));
+        return inWasm(mimes, (p, n) => env.js_selection(conn, p, n, source));
       }
       case 11: {
         const id = a.u32(), status = a.u32();

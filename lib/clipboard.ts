@@ -102,8 +102,21 @@
 // keys, as with `clipboard: false` (hooks.active) — and decided again when
 // a link opens.
 
-import { NO_SELECTION_BRIDGE, readSelectionText, setSelectionText, TEXT_MIMES, type Engine, type Event as WlandEvent } from './engine.ts';
+import { NO_SELECTION_BRIDGE, readSelectionText, setSelectionText, TEXT_MIMES, type Engine, type Event as WlandEvent, type SelectionEvent } from './engine.ts';
 import type { ClipboardHooks } from './input.ts';
+
+/** Policy for writing (or clearing) the page clipboard from a Wayland
+ *  selection event:
+ *  - `'focused'` (default): write while the desktop has focus and defer via
+ *    `verify` while away (for both focused `wl_data_device` clients and
+ *    data-control clients like `wl-copy`).
+ *  - `'seat-only'`: only bridge selections set or cleared by a regular
+ *    focused `wl_data_device` client; data-control selections stay inside
+ *    the Wayland desktop and never write or clear the page clipboard.
+ *  - `(event: SelectionEvent) => boolean`: custom predicate; return `false`
+ *    to keep that selection (or clear) inside the Wayland desktop without
+ *    modifying the page clipboard. */
+export type ClipboardWritePolicy = 'focused' | 'seat-only' | ((event: SelectionEvent) => boolean);
 
 export interface ClipboardBridgeOptions {
   engine: Engine;
@@ -112,6 +125,9 @@ export interface ClipboardBridgeOptions {
   container: HTMLElement;
   /** Largest text either way, in UTF-8 bytes. Default 4 MiB. */
   maxBytes?: number;
+  /** Which Wayland selection changes may write (or clear) the page clipboard.
+   *  Default `'focused'`. */
+  writePolicy?: ClipboardWritePolicy;
   log?(line: string): void;
 }
 
@@ -132,9 +148,16 @@ const GESTURE_MS = 5000;
 export function createClipboardBridge(options: ClipboardBridgeOptions): ClipboardBridge {
   const { engine, container } = options;
   const maxBytes = options.maxBytes ?? 4 * 1024 * 1024;
+  const writePolicy = options.writePolicy ?? 'focused';
   const log = options.log || (() => {});
   const enc = new TextEncoder();
   let disposed = false;
+
+  function allowWrite(ev: SelectionEvent): boolean {
+    if (writePolicy === 'focused') return true;
+    if (writePolicy === 'seat-only') return !ev.dataControl;
+    return writePolicy(ev);
+  }
 
   // (the module comment's table has the rules)
   let wlText: string | null = null;    // the Wayland clipboard's text, when known
@@ -344,6 +367,7 @@ export function createClipboardBridge(options: ClipboardBridgeOptions): Clipboar
       const cleared = wlText;
       wlText = null;
       owed = verify = null;
+      if (!allowWrite(ev)) return;
       if (cleared !== null && pageOurs && cleared === pageKnown) { // the page holds it
         if (inside) { owed = ''; write(false); }
         else verify = { write: '', ifPage: pageKnown };
@@ -357,6 +381,7 @@ export function createClipboardBridge(options: ClipboardBridgeOptions): Clipboar
     }
     owed = verify = null;
     wlText = null;
+    if (!allowWrite(ev)) return;
     if (!TEXT_MIMES.some((m) => ev.mimes.includes(m))) return;
     const wasInside = inside, left = leaves;
     readSelectionText(engine, { maxBytes }).then((text) => {

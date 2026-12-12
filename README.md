@@ -253,8 +253,14 @@ other apps from there.
 
 It never reads the page's clipboard on its own, with one exception: if the
 browser has already granted `clipboard-read` to the page, focusing the
-desktop reads it, so an app's Paste menu sees what you copied elsewhere. An
-app sees the page's text only while it has keyboard focus. Text copied
+desktop reads it, so an app's Paste menu sees what you copied elsewhere. A
+regular app (`wl_data_device`) sees the page's text only while it has keyboard
+focus; CLI tools and clipboard managers (`wl-copy`, `wl-paste`) use
+`ext-data-control-v1` / `wlr-data-control-unstable-v1` and work without a
+surface or focus. Pass `clipboard: { writePolicy: 'seat-only' }` (or a
+predicate `(ev) => boolean`) to `createWland` / `createClipboardBridge` to keep
+data-control writes inside the Wayland desktop without touching the page
+clipboard. Text copied
 inside the desktop and pasted back in stays the app's (no round trip), and
 a page clipboard that is older than an app's copy never replaces it. Text
 over 4 MiB is not bridged. Other types (HTML, images) are not bridged yet;
@@ -270,11 +276,12 @@ From code (both `wland/engine` and `wland/headless`):
 import { readSelectionText, setSelectionText } from 'wland/engine';
 
 await readSelectionText(engine);       // the app's clipboard as text, or null
-setSelectionText(engine, 'hello');     // offer text to the focused app
+setSelectionText(engine, 'hello');     // offer text to the focused app & data-control clients
 engine.readSelection('image/png');     // any type, as bytes (Promise)
 engine.setSelection({ 'text/html': '<b>hi</b>', 'text/plain': 'hi' });
-// 'selection' events tell you when it changes: { conn, mimes }
-// (an app's conn with no mimes: it cleared it; conn 0 with none: its owner went)
+// 'selection' events tell you when it changes: { conn, mimes, dataControl? }
+// (an app's conn with no mimes: it cleared it; conn 0 with none: its owner went;
+// dataControl: true when set or cleared via ext/zwlr data-control without focus)
 engine.selectionBridged();             // false on a relay too old for this:
 // reads then reject (NO_SELECTION_BRIDGE) and setSelection returns false
 ```
@@ -592,8 +599,8 @@ A few things to know:
   the event, until you call the engine again. Draw or copy it right away.
 - **Everything is plain data.** So the engine can live in a Worker behind
   `postMessage`.
-- **Focus new windows.** Call `keyboardEnter` for new toplevels. Some apps
-  wait for focus (`wl-copy` does). The input module does this for you.
+- **Focus new windows.** Call `keyboardEnter` for new toplevels. The input
+  module does this for you.
 - **Lock keys.** NumLock starts on and Caps Lock off; their key presses
   toggle them. Call `keyboardLocks(capsLock, numLock)` with the browser's
   state (`getModifierState`) before keys that depend on it, as the input

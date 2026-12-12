@@ -95,8 +95,9 @@ extern "env" fn js_handle_close(conn_id: u32, handle_id: u32) void;
 /// The clipboard selection changed: conn_id owns it now (0 = the embedder's
 /// own, wland_set_selection, or none when len = 0; an app's conn with len 0:
 /// it cleared the selection); ptr/len = the mime types it offers,
-/// NUL-separated, valid only during the call.
-extern "env" fn js_selection(conn_id: u32, ptr: [*]const u8, len: usize) void;
+/// NUL-separated, valid only during the call; source = 0 for regular
+/// wl_data_device / own / disconnect, 1 for data-control.
+extern "env" fn js_selection(conn_id: u32, ptr: [*]const u8, len: usize, source: u32) void;
 /// A wland_read_selection answered (FDMSG pipe_read from the relay): status
 /// 0 = the bytes at ptr/len are all of it, 1 = too large, 2 = the source
 /// timed out, 3 = failed. ptr valid only during the call.
@@ -903,7 +904,7 @@ fn sendPresented(ctx: ?*anyopaque, conn_id: u32, age_us: u32, msg: []const u8) v
     _ = core.stream.encodePresented(out_buf.items[start..], conn_id, age_us, msg);
 }
 
-fn selectionEvent(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8) void {
+fn selectionEvent(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8, source: u32) void {
     _ = ctx;
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(gpa);
@@ -911,7 +912,7 @@ fn selectionEvent(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8) voi
         if (i > 0) joined.append(gpa, 0) catch return;
         joined.appendSlice(gpa, m) catch return;
     }
-    js_selection(conn_id, joined.items.ptr, joined.items.len);
+    js_selection(conn_id, joined.items.ptr, joined.items.len, source);
 }
 
 fn surfaceEvent(ctx: ?*anyopaque, conn_id: u32, surface_id: u32, value: u32) void {

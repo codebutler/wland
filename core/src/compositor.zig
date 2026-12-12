@@ -85,6 +85,13 @@ pub const globals = [_]Global{
     // fd-free at every version.
     .{ .name = 17, .interface = "wp_presentation", .version = 3 },
     // (18 is wland_external_buffer_manager_v1, below: advertised per link)
+    // Data control (clipboard managers & CLI tools like wl-copy/wl-paste
+    // without requiring a focused surface). FD RULE: offer.receive (opcode 0)
+    // and source.send (opcode 0) carry pipe fds; offers use the same SRVOBJ
+    // kind 1 as primary selection offers (identical receive/destroy opcodes
+    // 0 and 1 in the relay), and source.send travels via FDMSG pipe/pipe_read.
+    .{ .name = 19, .interface = "ext_data_control_manager_v1", .version = 1 },
+    .{ .name = 20, .interface = "zwlr_data_control_manager_v1", .version = 2 },
 };
 
 /// linux-dmabuf, advertised only when the relay takes dmabufs: it says so
@@ -122,6 +129,17 @@ const dmabuf_mod_invalid: u64 = 0x00ff_ffff_ffff_ffff;
 const display_err_invalid_object: u32 = 0;
 // wl_subsurface.error
 const subsurface_err_bad_surface: u32 = 0;
+// ext_data_control_device_v1.error / zwlr_data_control_device_v1.error
+const dc_err_used_source: u32 = 1;
+// ext_data_control_source_v1.error / zwlr_data_control_source_v1.error
+const dc_err_invalid_offer: u32 = 1;
+
+/// Selection origin reported via `selection_fn` (and STREAM session EVENT
+/// selection / wasm `js_selection`): 0 = regular seat `wl_data_device` (or
+/// embedder's own / owner disconnect), 1 = data-control (`ext_data_control`
+/// or `zwlr_data_control`).
+pub const selection_source_seat: u32 = 0;
+pub const selection_source_data_control: u32 = 1;
 
 /// Planes a DRM format takes (create/create_immed: a mismatch is
 /// `incomplete`). Single-plane unless listed; extend with the format table.
@@ -679,12 +697,47 @@ const Positioner = struct {
 /// A popup's placement: its configure's x, y, width, height.
 const Placed = struct { x: i32, y: i32, w: i32, h: i32 };
 
-/// The selection: which conn's wl_data_source currently owns the clipboard.
-/// conn 0 (no relay conn has it) = the embedder's own selection
+/// Which Wayland source interface owns a selection. Needed to send the right
+/// `send` / `cancelled` opcodes and look up offered MIME types across seat
+/// data devices and data-control devices.
+const SelectionSourceKind = enum(u8) {
+    /// wl_data_source (clipboard/dnd) or zwp_primary_selection_source_v1 (primary)
+    seat = 0,
+    /// ext_data_control_source_v1
+    ext_data_control = 1,
+    /// zwlr_data_control_source_v1
+    wlr_data_control = 2,
+};
+
+/// The selection: which conn's source currently owns the clipboard (or primary
+/// selection). conn 0 (no relay conn has it) = the embedder's own selection
 /// (setOwnSelection), `source` then its generation (`own_gen`). Also what
-/// an offer proxies (Conn.offers): `dnd` marks an offer of the embedder's
-/// own drag (beginOwnDrag; conn 0, `source` = its generation).
-const Selection = struct { conn: u32, source: u32, dnd: bool = false };
+/// an offer proxies (Conn.offers / primary_offers / dc_offers): `dnd` marks
+/// an offer of the embedder's own drag (beginOwnDrag; conn 0, `source` = its
+/// generation).
+const Selection = struct {
+    conn: u32,
+    source: u32,
+    dnd: bool = false,
+    kind: SelectionSourceKind = .seat,
+};
+
+/// A client's ext_data_control_source_v1 or zwlr_data_control_source_v1.
+/// Per spec, calling `offer` after `set_selection`/`set_primary_selection`
+/// raises `invalid_offer`, and passing a previously used source again raises
+/// `used_source`.
+const DataControlSource = struct {
+    kind: SelectionSourceKind,
+    mimes: std.ArrayList([]u8) = .empty,
+    used: bool = false,
+};
+
+/// Server-allocated ext_data_control_offer_v1 or zwlr_data_control_offer_v1
+/// proxying either the clipboard or primary selection.
+const DataControlOffer = struct {
+    sel: Selection,
+    primary: bool,
+};
 
 /// The embedder's own drag (beginOwnDrag: an HTML drag from the page): the
 /// types it offers and the source actions, from its start; the payloads
@@ -1000,6 +1053,16 @@ const Conn = struct {
     /// server-allocated zwp_primary_selection_offer_v1 id → the primary
     /// selection it proxies (mirrors `offers`, stale offers keep routing)
     primary_offers: std.AutoHashMapUnmanaged(u32, Selection) = .empty,
+    // ---- data-control (ext-data-control-v1 & wlr-data-control-unstable-v1) ----
+    /// ext_data_control_device_v1 objects (not focus-gated; each gets offers immediately)
+    ext_dc_devices: SeatObjects = .{},
+    /// zwlr_data_control_device_v1 objects (v1: selection only; v2: + primary_selection)
+    wlr_dc_devices: SeatObjects = .{},
+    /// ext_data_control_source_v1 / zwlr_data_control_source_v1 id → source state
+    dc_sources: std.AutoHashMapUnmanaged(u32, DataControlSource) = .empty,
+    /// server-allocated ext_data_control_offer_v1 / zwlr_data_control_offer_v1
+    /// id → proxied selection (announced via SRVOBJ kind 1 like primary offers)
+    dc_offers: std.AutoHashMapUnmanaged(u32, DataControlOffer) = .empty,
     /// wp_viewport / wp_fractional_scale_v1 object id → its wl_surface id.
     /// Kept separate from the Surface (which dies with its wl_surface) so a
     /// request on a viewport whose surface was destroyed can raise no_surface.
@@ -1202,8 +1265,9 @@ pub const Compositor = struct {
     /// source or conn went, or the embedder set its own): `conn_id` owns it
     /// now (0 = the embedder's own, or none when `mimes` is empty; a client
     /// with no `mimes`: it cleared the selection), `mimes` what it offers,
-    /// valid only during the call. Not the primary.
-    selection_fn: ?*const fn (ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8) void = null,
+    /// valid only during the call, and `source` (`selection_source_seat` or
+    /// `selection_source_data_control`). Not the primary.
+    selection_fn: ?*const fn (ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8, source: u32) void = null,
     /// in-flight dnd session, if any (normal pointer delivery is suppressed)
     drag: ?Drag = null,
     /// The embedder's own drag's types and payloads (beginOwnDrag): while
@@ -1417,6 +1481,10 @@ pub const Compositor = struct {
         while (primary_mimes_it.next()) |list| self.freeMimes(list);
         conn.primary_source_mimes.deinit(self.gpa);
         conn.primary_offers.deinit(self.gpa);
+        var dc_it = conn.dc_sources.valueIterator();
+        while (dc_it.next()) |src| self.freeMimes(&src.mimes);
+        conn.dc_sources.deinit(self.gpa);
+        conn.dc_offers.deinit(self.gpa);
         conn.viewports.deinit(self.gpa);
         conn.frac_scales.deinit(self.gpa);
         conn.dmabuf_params.deinit(self.gpa);
@@ -2120,6 +2188,70 @@ pub const Compositor = struct {
         // zwp_primary_selection_offer_v1 requests never reach here: `receive`
         // is intercepted server-side (FDMSG pipe → onPipeReceive), and `destroy`
         // is handled by the generic destructor block below.
+        else if (std.mem.eql(u8, iface.name, "ext_data_control_manager_v1") or std.mem.eql(u8, iface.name, "zwlr_data_control_manager_v1")) {
+            const is_ext = std.mem.eql(u8, iface.name, "ext_data_control_manager_v1");
+            const kind: SelectionSourceKind = if (is_ext) .ext_data_control else .wlr_data_control;
+            if (std.mem.eql(u8, msg.name, "create_data_source")) {
+                try conn.dc_sources.put(self.gpa, args[0].new_id, .{ .kind = kind });
+            } else if (std.mem.eql(u8, msg.name, "get_data_device")) {
+                const id = args[0].new_id;
+                const dev: SeatObjects.Obj = .{ .id = id, .version = entry.version };
+                if (is_ext) {
+                    if (!conn.ext_dc_devices.add(id, entry.version)) {
+                        self.sendEvent(conn_id, id, "ext_data_control_device_v1", "finished", &.{});
+                        return self.seatObjectIgnored(conn_id, "ext_data_control_device_v1", id);
+                    }
+                    // Spec: first selection and primary_selection sent immediately on bind.
+                    self.offerDataControlSelection(conn_id, conn, dev, .ext_data_control, false);
+                    self.offerDataControlSelection(conn_id, conn, dev, .ext_data_control, true);
+                } else {
+                    if (!conn.wlr_dc_devices.add(id, entry.version)) {
+                        self.sendEvent(conn_id, id, "zwlr_data_control_device_v1", "finished", &.{});
+                        return self.seatObjectIgnored(conn_id, "zwlr_data_control_device_v1", id);
+                    }
+                    self.offerDataControlSelection(conn_id, conn, dev, .wlr_data_control, false);
+                    if (entry.version >= 2) {
+                        self.offerDataControlSelection(conn_id, conn, dev, .wlr_data_control, true);
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, iface.name, "ext_data_control_source_v1") or std.mem.eql(u8, iface.name, "zwlr_data_control_source_v1")) {
+            if (std.mem.eql(u8, msg.name, "offer")) {
+                if (conn.dc_sources.getPtr(header.object_id)) |src| {
+                    if (src.used) {
+                        return self.sendError(conn_id, header.object_id, dc_err_invalid_offer, "offer sent after set_selection");
+                    }
+                    try self.addSourceMime(conn_id, &src.mimes, args[0].string);
+                }
+            }
+        } else if (std.mem.eql(u8, iface.name, "ext_data_control_device_v1") or std.mem.eql(u8, iface.name, "zwlr_data_control_device_v1")) {
+            const is_ext = std.mem.eql(u8, iface.name, "ext_data_control_device_v1");
+            const dev_kind: SelectionSourceKind = if (is_ext) .ext_data_control else .wlr_data_control;
+            const is_primary = std.mem.eql(u8, msg.name, "set_primary_selection");
+            if (std.mem.eql(u8, msg.name, "set_selection") or is_primary) {
+                const source_id = args[0].object;
+                if (source_id != 0) {
+                    const src = conn.dc_sources.getPtr(source_id) orelse {
+                        return self.sendError(conn_id, 1, display_err_invalid_object, "invalid data control source");
+                    };
+                    if (src.kind != dev_kind) {
+                        return self.sendError(conn_id, 1, display_err_invalid_object, "data control source interface mismatch");
+                    }
+                    if (src.used) {
+                        return self.sendError(conn_id, header.object_id, dc_err_used_source, "data control source was already used");
+                    }
+                    src.used = true;
+                }
+                if (is_primary) {
+                    self.setPrimarySelectionWithKind(conn_id, source_id, dev_kind);
+                } else {
+                    self.setSelectionWithKind(conn_id, source_id, dev_kind);
+                }
+            }
+        }
+        // ext_data_control_offer_v1 / zwlr_data_control_offer_v1 requests never
+        // reach here: `receive` is intercepted server-side (FDMSG pipe →
+        // onPipeReceive via SRVOBJ kind 1), and `destroy` runs below.
         else if (std.mem.eql(u8, iface.name, "zxdg_decoration_manager_v1") and std.mem.eql(u8, msg.name, "get_toplevel_decoration")) {
             if (surfaceByToplevelId(conn, args[1].object)) |surface| {
                 // (the new object is already tracked: the error names it)
@@ -2557,6 +2689,28 @@ pub const Compositor = struct {
                 }
             } else if (std.mem.eql(u8, iface.name, "zwp_primary_selection_offer_v1")) {
                 _ = conn.primary_offers.remove(header.object_id);
+            } else if (std.mem.eql(u8, iface.name, "ext_data_control_source_v1") or std.mem.eql(u8, iface.name, "zwlr_data_control_source_v1")) {
+                if (conn.dc_sources.fetchRemove(header.object_id)) |kv| {
+                    var src = kv.value;
+                    self.freeMimes(&src.mimes);
+                }
+                self.orphanOffers(conn_id, header.object_id, false);
+                self.orphanOffers(conn_id, header.object_id, true);
+                if (self.selection) |sel| {
+                    if (sel.conn == conn_id and sel.source == header.object_id) {
+                        self.selection = null;
+                        self.broadcastSelection();
+                        self.notifySelection();
+                    }
+                }
+                if (self.primary_selection) |sel| {
+                    if (sel.conn == conn_id and sel.source == header.object_id) {
+                        self.primary_selection = null;
+                        self.broadcastPrimarySelection();
+                    }
+                }
+            } else if (std.mem.eql(u8, iface.name, "ext_data_control_offer_v1") or std.mem.eql(u8, iface.name, "zwlr_data_control_offer_v1")) {
+                _ = conn.dc_offers.remove(header.object_id);
             } else if (std.mem.eql(u8, iface.name, "wp_viewport")) {
                 // destroying the viewport removes crop+scale from the surface
                 // at the next commit (spec) — reset the pending state now
@@ -2611,6 +2765,10 @@ pub const Compositor = struct {
                 conn.data_devices.remove(header.object_id);
             } else if (std.mem.eql(u8, iface.name, "zwp_primary_selection_device_v1")) {
                 conn.primary_devices.remove(header.object_id);
+            } else if (std.mem.eql(u8, iface.name, "ext_data_control_device_v1")) {
+                conn.ext_dc_devices.remove(header.object_id);
+            } else if (std.mem.eql(u8, iface.name, "zwlr_data_control_device_v1")) {
+                conn.wlr_dc_devices.remove(header.object_id);
             } else if (std.mem.eql(u8, iface.name, "zwp_locked_pointer_v1") or std.mem.eql(u8, iface.name, "zwp_confined_pointer_v1")) {
                 // destroying it unlocks / unconfines (no event: it is gone);
                 // a lock the embedder holds or asked for is let go
@@ -3993,39 +4151,83 @@ pub const Compositor = struct {
         };
     }
 
+    fn selectionSourceFlag(kind: SelectionSourceKind) u32 {
+        return switch (kind) {
+            .seat => selection_source_seat,
+            .ext_data_control, .wlr_data_control => selection_source_data_control,
+        };
+    }
+
+    fn sendOpcode(kind: SelectionSourceKind, is_primary: bool) u16 {
+        return switch (kind) {
+            .seat => if (is_primary)
+                comptime protocol.find("zwp_primary_selection_source_v1").?.eventIndex("send").?
+            else
+                comptime protocol.find("wl_data_source").?.eventIndex("send").?,
+            .ext_data_control => comptime protocol.find("ext_data_control_source_v1").?.eventIndex("send").?,
+            .wlr_data_control => comptime protocol.find("zwlr_data_control_source_v1").?.eventIndex("send").?,
+        };
+    }
+
+    fn cancelSource(self: *Compositor, sel: Selection, comptime is_primary: bool) void {
+        switch (sel.kind) {
+            .seat => if (is_primary)
+                self.sendEvent(sel.conn, sel.source, "zwp_primary_selection_source_v1", "cancelled", &.{})
+            else
+                self.sendEvent(sel.conn, sel.source, "wl_data_source", "cancelled", &.{}),
+            .ext_data_control => self.sendEvent(sel.conn, sel.source, "ext_data_control_source_v1", "cancelled", &.{}),
+            .wlr_data_control => self.sendEvent(sel.conn, sel.source, "zwlr_data_control_source_v1", "cancelled", &.{}),
+        }
+    }
+
+    fn sourceMimes(src_conn: *const Conn, sel: Selection, is_primary: bool) ?[]const []u8 {
+        return switch (sel.kind) {
+            .seat => if (is_primary)
+                (src_conn.primary_source_mimes.get(sel.source) orelse return null).items
+            else
+                (src_conn.source_mimes.get(sel.source) orelse return null).items,
+            .ext_data_control, .wlr_data_control => (src_conn.dc_sources.getPtr(sel.source) orelse return null).mimes.items,
+        };
+    }
+
     fn setSelection(self: *Compositor, conn_id: u32, source_id: u32) void {
+        self.setSelectionWithKind(conn_id, source_id, .seat);
+    }
+
+    fn setSelectionWithKind(self: *Compositor, conn_id: u32, source_id: u32, kind: SelectionSourceKind) void {
         if (self.selection) |old| {
             // replaced (or cleared) → previous source is done; wl-copy exits on this
             if (old.conn == 0) {
                 self.dropOwnSelection(); // the embedder's: nobody to cancel
-            } else if (!(old.conn == conn_id and old.source == source_id)) {
-                self.sendEvent(old.conn, old.source, "wl_data_source", "cancelled", &.{});
+            } else if (!(old.conn == conn_id and old.source == source_id and old.kind == kind)) {
+                self.cancelSource(old, false);
             }
         }
-        self.selection = if (source_id != 0) .{ .conn = conn_id, .source = source_id } else null;
+        self.selection = if (source_id != 0) .{ .conn = conn_id, .source = source_id, .kind = kind } else null;
         self.broadcastSelection();
         // an explicit clear (set_selection(null)) names the client that
         // cleared it, with no types: the embedder tells it apart from the
         // owner going (conn 0, no types) — the page clipboard follows a clear
         if (source_id == 0) {
-            if (self.selection_fn) |f| f(self.ctx, conn_id, &.{});
+            if (self.selection_fn) |f| f(self.ctx, conn_id, &.{}, selectionSourceFlag(kind));
         } else self.notifySelection();
     }
 
     /// Tell the embedder what the clipboard selection is now (selection_fn).
     fn notifySelection(self: *Compositor) void {
         const f = self.selection_fn orelse return;
-        const sel = self.selection orelse return f(self.ctx, 0, &.{});
+        const sel = self.selection orelse return f(self.ctx, 0, &.{}, selection_source_seat);
         if (sel.conn == 0) {
-            const own = &(self.own_selection orelse return f(self.ctx, 0, &.{}));
+            const own = &(self.own_selection orelse return f(self.ctx, 0, &.{}, selection_source_seat));
             var mimes: std.ArrayList([]const u8) = .empty;
             defer mimes.deinit(self.gpa);
             for (own.entries.items) |e| mimes.append(self.gpa, e.mime) catch return;
-            return f(self.ctx, 0, mimes.items);
+            return f(self.ctx, 0, mimes.items, selection_source_seat);
         }
-        const src_conn = self.conns.get(sel.conn) orelse return f(self.ctx, sel.conn, &.{});
-        const list = src_conn.source_mimes.get(sel.source) orelse return f(self.ctx, sel.conn, &.{});
-        f(self.ctx, sel.conn, list.items);
+        const flag = selectionSourceFlag(sel.kind);
+        const src_conn = self.conns.get(sel.conn) orelse return f(self.ctx, sel.conn, &.{}, flag);
+        const list = sourceMimes(src_conn, sel, false) orelse return f(self.ctx, sel.conn, &.{}, flag);
+        f(self.ctx, sel.conn, list, flag);
     }
 
     fn dropOwnSelection(self: *Compositor) void {
@@ -4068,7 +4270,7 @@ pub const Compositor = struct {
         }
         const own = try self.parseOwnEntries(entries);
         if (self.selection) |old| {
-            if (old.conn != 0) self.sendEvent(old.conn, old.source, "wl_data_source", "cancelled", &.{});
+            if (old.conn != 0) self.cancelSource(old, false);
         }
         self.dropOwnSelection();
         self.own_selection = own;
@@ -4138,13 +4340,13 @@ pub const Compositor = struct {
         const sel = self.selection orelse return false;
         if (sel.conn == 0 or mime.len == 0 or mime.len > max_mime_len) return false;
         const src_conn = self.conns.get(sel.conn) orelse return false;
-        const list = src_conn.source_mimes.get(sel.source) orelse return false;
-        const offered = for (list.items) |m| {
+        const list = sourceMimes(src_conn, sel, false) orelse return false;
+        const offered = for (list) |m| {
             if (std.mem.eql(u8, m, mime)) break true;
         } else false;
         if (!offered) return false;
         const fdmsg_fn = self.fdmsg_fn orelse return false;
-        const opcode = comptime protocol.find("wl_data_source").?.eventIndex("send").?;
+        const opcode = sendOpcode(sel.kind, false);
         var buf: [512]u8 = undefined;
         const msg = wire.encode(&buf, sel.source, opcode, &.{ .{ .string = mime }, .fd }) catch return false;
         var aux: [8]u8 = undefined;
@@ -4155,13 +4357,17 @@ pub const Compositor = struct {
     }
 
     /// Deliver the current selection to every conn that holds keyboard focus
-    /// (at most one in practice — the embedder moves focus with blur-first).
+    /// (its wl_data_devices) AND to every active data-control device regardless
+    /// of keyboard focus.
     fn broadcastSelection(self: *Compositor) void {
         var it = self.conns.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.*.keyboard_focus != 0) {
-                self.deliverSelection(kv.key_ptr.*, kv.value_ptr.*);
+            const conn_id = kv.key_ptr.*;
+            const conn = kv.value_ptr.*;
+            if (conn.keyboard_focus != 0) {
+                self.deliverSelection(conn_id, conn);
             }
+            self.deliverDataControlSelection(conn_id, conn, false);
         }
     }
 
@@ -4188,7 +4394,7 @@ pub const Compositor = struct {
             break :blk own_mimes[0..n];
         } else blk: {
             const src_conn = self.conns.get(sel.conn) orelse return;
-            break :blk (src_conn.source_mimes.get(sel.source) orelse return).items;
+            break :blk sourceMimes(src_conn, sel, false) orelse return;
         };
 
         const offer_id = self.newOffer(conn, dev.version, sel, false) orelse return;
@@ -4197,6 +4403,74 @@ pub const Compositor = struct {
             self.sendEvent(conn_id, offer_id, "wl_data_offer", "offer", &.{.{ .string = mime }});
         }
         self.sendEvent(conn_id, dev.id, "wl_data_device", "selection", &.{.{ .object = offer_id }});
+    }
+
+    /// Deliver clipboard or primary selection to every data-control device of
+    /// `conn` (never gated on keyboard focus).
+    fn deliverDataControlSelection(self: *Compositor, conn_id: u32, conn: *Conn, comptime primary: bool) void {
+        for (conn.ext_dc_devices.slice()) |dev| {
+            self.offerDataControlSelection(conn_id, conn, dev, .ext_data_control, primary);
+        }
+        for (conn.wlr_dc_devices.slice()) |dev| {
+            if (primary and dev.version < 2) continue;
+            self.offerDataControlSelection(conn_id, conn, dev, .wlr_data_control, primary);
+        }
+    }
+
+    /// Introduce a fresh ext_data_control_offer_v1 / zwlr_data_control_offer_v1
+    /// on `dev`, announce its MIME types, then send `selection` or
+    /// `primary_selection` (or NULL when empty). Uses SRVOBJ kind 1 so the
+    /// relay watches `receive` at opcode 0 and `destroy` at opcode 1.
+    fn offerDataControlSelection(
+        self: *Compositor,
+        conn_id: u32,
+        conn: *Conn,
+        dev: SeatObjects.Obj,
+        comptime kind: SelectionSourceKind,
+        comptime primary: bool,
+    ) void {
+        const dev_iface = comptime if (kind == .ext_data_control) "ext_data_control_device_v1" else "zwlr_data_control_device_v1";
+        const offer_iface = comptime if (kind == .ext_data_control) "ext_data_control_offer_v1" else "zwlr_data_control_offer_v1";
+        const sel_event = comptime if (primary) "primary_selection" else "selection";
+        const maybe_sel = if (primary) self.primary_selection else self.selection;
+        const sel = maybe_sel orelse {
+            self.sendEvent(conn_id, dev.id, dev_iface, sel_event, &.{.{ .object = 0 }});
+            return;
+        };
+        var own_mimes: [own_selection_max_mimes][]const u8 = undefined;
+        const mimes: []const []const u8 = if (sel.conn == 0) blk: {
+            if (primary) return;
+            const own = &(self.own_selection orelse return);
+            const n = @min(own.entries.items.len, own_mimes.len);
+            for (own.entries.items[0..n], 0..) |e, i| own_mimes[i] = e.mime;
+            break :blk own_mimes[0..n];
+        } else blk: {
+            const src_conn = self.conns.get(sel.conn) orelse return;
+            break :blk sourceMimes(src_conn, sel, primary) orelse return;
+        };
+
+        const offer_id = self.newDataControlOffer(conn, kind, sel, primary) orelse return;
+        if (self.srvobj_fn) |f| f(self.ctx, conn_id, offer_id, srvobj_kind_primary_offer);
+        self.sendEvent(conn_id, dev.id, dev_iface, "data_offer", &.{.{ .new_id = offer_id }});
+        for (mimes) |mime| {
+            self.sendEvent(conn_id, offer_id, offer_iface, "offer", &.{.{ .string = mime }});
+        }
+        self.sendEvent(conn_id, dev.id, dev_iface, sel_event, &.{.{ .object = offer_id }});
+    }
+
+    fn newDataControlOffer(self: *Compositor, conn: *Conn, kind: SelectionSourceKind, sel: Selection, primary: bool) ?u32 {
+        const offer_id = conn.next_server_id;
+        const iface = if (kind == .ext_data_control)
+            comptime protocol.find("ext_data_control_offer_v1").?
+        else
+            comptime protocol.find("zwlr_data_control_offer_v1").?;
+        conn.objects.put(self.gpa, offer_id, iface, 1) catch return null;
+        conn.dc_offers.put(self.gpa, offer_id, .{ .sel = sel, .primary = primary }) catch {
+            conn.objects.remove(offer_id);
+            return null;
+        };
+        conn.next_server_id += 1;
+        return offer_id;
     }
 
     /// A fresh server id (the conn's one dense counter, objects.zig) for a
@@ -4225,13 +4499,17 @@ pub const Compositor = struct {
     pub fn onPipeReceive(self: *Compositor, conn_id: u32, bytes: []const u8, token: u32) void {
         const conn = self.conns.get(conn_id) orelse return;
         const header = wire.Header.parse(bytes) catch return;
-        // server ids are one contiguous space shared by both offer types; the
-        // map membership (not the id value) tells them apart
-        const is_primary = conn.primary_offers.contains(header.object_id);
-        const offer = (if (is_primary)
-            conn.primary_offers.get(header.object_id)
-        else
-            conn.offers.get(header.object_id)) orelse {
+        // server ids are one contiguous space shared by wl_data_offer,
+        // zwp_primary_selection_offer_v1, and data-control offers; map
+        // membership tells them apart
+        var is_primary = false;
+        const offer: Selection = if (conn.dc_offers.get(header.object_id)) |dco| blk: {
+            is_primary = dco.primary;
+            break :blk dco.sel;
+        } else if (conn.primary_offers.get(header.object_id)) |po| blk: {
+            is_primary = true;
+            break :blk po;
+        } else conn.offers.get(header.object_id) orelse {
             self.logf("c{d}: receive on unknown offer @{d}", .{ conn_id, header.object_id });
             return self.dropPipe(conn_id, token);
         };
@@ -4251,10 +4529,7 @@ pub const Compositor = struct {
         // whatever the source's id names by now
         if (offer.source == 0 or self.conns.get(offer.conn) == null) return self.dropPipe(conn_id, token);
         const fdmsg_fn = self.fdmsg_fn orelse return;
-        const opcode = if (is_primary)
-            comptime protocol.find("zwp_primary_selection_source_v1").?.eventIndex("send").?
-        else
-            comptime protocol.find("wl_data_source").?.eventIndex("send").?;
+        const opcode = sendOpcode(offer.kind, is_primary);
         var buf: [512]u8 = undefined;
         const msg = wire.encode(&buf, offer.source, opcode, &.{ .{ .string = mime }, .fd }) catch
             return self.dropPipe(conn_id, token);
@@ -4307,6 +4582,12 @@ pub const Compositor = struct {
             while (it.next()) |o| {
                 if (o.conn == src_conn and o.source == source_id) o.source = 0;
             }
+            var dc_it = c.*.dc_offers.valueIterator();
+            while (dc_it.next()) |dco| {
+                if (dco.primary == primary and dco.sel.conn == src_conn and dco.sel.source == source_id) {
+                    dco.sel.source = 0;
+                }
+            }
         }
     }
 
@@ -4319,24 +4600,32 @@ pub const Compositor = struct {
     // ------------------------------------------------------------------
 
     fn setPrimarySelection(self: *Compositor, conn_id: u32, source_id: u32) void {
+        self.setPrimarySelectionWithKind(conn_id, source_id, .seat);
+    }
+
+    fn setPrimarySelectionWithKind(self: *Compositor, conn_id: u32, source_id: u32, kind: SelectionSourceKind) void {
         if (self.primary_selection) |old| {
             // replaced (or cleared) → previous source is cancelled
-            if (!(old.conn == conn_id and old.source == source_id)) {
-                self.sendEvent(old.conn, old.source, "zwp_primary_selection_source_v1", "cancelled", &.{});
+            if (!(old.conn == conn_id and old.source == source_id and old.kind == kind)) {
+                self.cancelSource(old, true);
             }
         }
-        self.primary_selection = if (source_id != 0) .{ .conn = conn_id, .source = source_id } else null;
+        self.primary_selection = if (source_id != 0) .{ .conn = conn_id, .source = source_id, .kind = kind } else null;
         self.broadcastPrimarySelection();
     }
 
     /// Deliver the current primary selection to every conn holding keyboard
-    /// focus (at most one — the embedder moves focus blur-first).
+    /// focus (its primary devices) AND to every active data-control device
+    /// supporting primary selection regardless of keyboard focus.
     fn broadcastPrimarySelection(self: *Compositor) void {
         var it = self.conns.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.*.keyboard_focus != 0) {
-                self.deliverPrimarySelection(kv.key_ptr.*, kv.value_ptr.*);
+            const conn_id = kv.key_ptr.*;
+            const conn = kv.value_ptr.*;
+            if (conn.keyboard_focus != 0) {
+                self.deliverPrimarySelection(conn_id, conn);
             }
+            self.deliverDataControlSelection(conn_id, conn, true);
         }
     }
 
@@ -4354,7 +4643,7 @@ pub const Compositor = struct {
             return;
         };
         const src_conn = self.conns.get(sel.conn) orelse return;
-        const mimes = src_conn.primary_source_mimes.get(sel.source) orelse return;
+        const mimes = sourceMimes(src_conn, sel, true) orelse return;
 
         const offer_id = self.newOffer(conn, 1, sel, true) orelse return;
         // tell the server this server id is a PRIMARY offer (SRVOBJ frame) so
@@ -4364,7 +4653,7 @@ pub const Compositor = struct {
         // per offer: each device's offer is an id of its own.
         if (self.srvobj_fn) |f| f(self.ctx, conn_id, offer_id, srvobj_kind_primary_offer);
         self.sendEvent(conn_id, device_id, "zwp_primary_selection_device_v1", "data_offer", &.{.{ .new_id = offer_id }});
-        for (mimes.items) |mime| {
+        for (mimes) |mime| {
             self.sendEvent(conn_id, offer_id, "zwp_primary_selection_offer_v1", "offer", &.{.{ .string = mime }});
         }
         self.sendEvent(conn_id, device_id, "zwp_primary_selection_device_v1", "selection", &.{.{ .object = offer_id }});
@@ -6103,8 +6392,9 @@ const TestSink = struct {
     // last fdmsg aux bytes (first 128) — pipe writes carry token ++ data
     fdmsg_aux: [128]u8 = undefined,
     fdmsg_calls: u32 = 0,
-    // selection_fn: last owner, its mimes joined with ',', + count
+    // selection_fn: last owner, its mimes joined with ',', origin + count
     sel_conn: u32 = 0xffffffff,
+    sel_source: u32 = 0xffffffff,
     sel_mimes: [128]u8 = undefined,
     sel_mimes_len: usize = 0,
     sel_calls: u32 = 0,
@@ -6190,9 +6480,10 @@ const TestSink = struct {
         self.app_id_calls += 1;
     }
 
-    fn selection(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8) void {
+    fn selection(ctx: ?*anyopaque, conn_id: u32, mimes: []const []const u8, source: u32) void {
         const self: *TestSink = @ptrCast(@alignCast(ctx.?));
         self.sel_conn = conn_id;
+        self.sel_source = source;
         self.sel_calls += 1;
         self.sel_mimes_len = 0;
         for (mimes, 0..) |m, i| {
@@ -13102,7 +13393,7 @@ const ReplayRecorder = struct {
     fn region(ctx: ?*anyopaque, c: u32, s: u32, r: ?*const Region) void {
         of(ctx).add("region {d} {d} {d}", .{ c, s, if (r) |x| x.slice().len else 99 });
     }
-    fn selection(ctx: ?*anyopaque, c: u32, mimes: []const []const u8) void {
+    fn selection(ctx: ?*anyopaque, c: u32, mimes: []const []const u8, _: u32) void {
         of(ctx).add("selection {d} {d}", .{ c, mimes.len });
     }
     fn shape(ctx: ?*anyopaque, c: u32, v: u32) void {
@@ -13230,4 +13521,282 @@ test "replay: an embedder attaching later is told each surface (parents first: r
     rec.clear();
     comp.replaySurfaces();
     try rec.expect(&.{ "surface 1 9 2", "region 1 9 1" });
+}
+
+test "data-control: ext_data_control_manager_v1 and zwlr_data_control_manager_v1 bind, deliver without focus, interop with wl_data_device + primary + host selection, cancel, disconnect, and enforce errors" {
+    var sink: TestSink = undefined;
+    var comp = testSetup(&sink);
+    defer comp.deinit();
+    defer sink.events.deinit(sink.gpa);
+    comp.fdmsg_fn = TestSink.fdmsg;
+    comp.selection_fn = TestSink.selection;
+    comp.applyFeature(@intFromEnum(stream.FeatureKind.selection_cache), &.{});
+
+    const ext_mgr = comptime protocol.find("ext_data_control_manager_v1").?;
+    const ext_dev = comptime protocol.find("ext_data_control_device_v1").?;
+    const ext_src = comptime protocol.find("ext_data_control_source_v1").?;
+    const ext_off = comptime protocol.find("ext_data_control_offer_v1").?;
+    const wlr_mgr = comptime protocol.find("zwlr_data_control_manager_v1").?;
+    const wlr_dev = comptime protocol.find("zwlr_data_control_device_v1").?;
+    const wlr_src = comptime protocol.find("zwlr_data_control_source_v1").?;
+    const wlr_off = comptime protocol.find("zwlr_data_control_offer_v1").?;
+    const ddm = comptime protocol.find("wl_data_device_manager").?;
+    const dd = comptime protocol.find("wl_data_device").?;
+    const ds = comptime protocol.find("wl_data_source").?;
+    const do = comptime protocol.find("wl_data_offer").?;
+    const pdev = comptime protocol.find("zwp_primary_selection_device_v1").?;
+    const psrc = comptime protocol.find("zwp_primary_selection_source_v1").?;
+    const poff = comptime protocol.find("zwp_primary_selection_offer_v1").?;
+
+    var buf: [256]u8 = undefined;
+    const H = struct {
+        fn send(c: *Compositor, b: []u8, cid: u32, obj: u32, op: u16, args: []const wire.Value) !void {
+            try c.onWire(cid, wire.encodeMessage(b, obj, op, args));
+        }
+        fn lastU32(s: *const TestSink, cid: u32, obj: u32, op: u16) ?u32 {
+            var found: ?u32 = null;
+            for (s.events.items) |ev| {
+                if (ev.conn_id == cid and ev.object_id == obj and ev.opcode == op) {
+                    found = std.mem.readInt(u32, ev.bytes[wire.header_size..][0..4], .little);
+                }
+            }
+            return found;
+        }
+        fn count(s: *const TestSink, cid: u32, obj: u32, op: u16) usize {
+            var n: usize = 0;
+            for (s.events.items) |ev| {
+                if (ev.conn_id == cid and ev.object_id == obj and ev.opcode == op) n += 1;
+            }
+            return n;
+        }
+    };
+
+    // 1. Both globals advertised on registry
+    try comp.connOpen(1); // ext data-control client (no surface, no focus!)
+    try H.send(&comp, &buf, 1, 1, 1, &.{.{ .new_id = 2 }}); // get_registry
+    var saw_ext = false;
+    var saw_wlr = false;
+    for (sink.events.items) |ev| {
+        if (ev.conn_id == 1 and ev.object_id == 2 and ev.opcode == 0) {
+            var vals: [wire.max_args]wire.Value = undefined;
+            const a = try wire.decodeArgs(ev.bytes[wire.header_size..ev.len], &.{ .uint, .string, .uint }, &vals);
+            if (std.mem.eql(u8, a[1].string.?, "ext_data_control_manager_v1")) {
+                try std.testing.expectEqual(@as(u32, 1), a[2].uint);
+                saw_ext = true;
+            } else if (std.mem.eql(u8, a[1].string.?, "zwlr_data_control_manager_v1")) {
+                try std.testing.expectEqual(@as(u32, 2), a[2].uint);
+                saw_wlr = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_ext and saw_wlr);
+
+    // 2. Bind ext_data_control (conn 1), zwlr_data_control v2 (conn 2), zwlr_data_control v1 (conn 3)
+    //    NONE of them have a surface or keyboard focus.
+    try H.send(&comp, &buf, 1, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 3 } } });
+    try H.send(&comp, &buf, 1, 2, 0, &.{ .{ .uint = 19 }, .{ .new_id_dynamic = .{ .interface = "ext_data_control_manager_v1", .version = 1, .id = 10 } } });
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 1, 10, comptime ext_mgr.requestIndex("get_data_device").?, &.{ .{ .new_id = 11 }, .{ .object = 3 } });
+    // Immediate selection(null) and primary_selection(null) on bind
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 1, 11, comptime ext_dev.eventIndex("selection").?));
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 1, 11, comptime ext_dev.eventIndex("primary_selection").?));
+
+    try comp.connOpen(2); // wlr v2 client (no surface, no focus)
+    try H.send(&comp, &buf, 2, 1, 1, &.{.{ .new_id = 2 }});
+    try H.send(&comp, &buf, 2, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 3 } } });
+    try H.send(&comp, &buf, 2, 2, 0, &.{ .{ .uint = 20 }, .{ .new_id_dynamic = .{ .interface = "zwlr_data_control_manager_v1", .version = 2, .id = 10 } } });
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 2, 10, comptime wlr_mgr.requestIndex("get_data_device").?, &.{ .{ .new_id = 11 }, .{ .object = 3 } });
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("selection").?));
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("primary_selection").?));
+
+    try comp.connOpen(3); // wlr v1 client (no primary_selection event!)
+    try H.send(&comp, &buf, 3, 1, 1, &.{.{ .new_id = 2 }});
+    try H.send(&comp, &buf, 3, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 3 } } });
+    try H.send(&comp, &buf, 3, 2, 0, &.{ .{ .uint = 20 }, .{ .new_id_dynamic = .{ .interface = "zwlr_data_control_manager_v1", .version = 1, .id = 10 } } });
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 3, 10, comptime wlr_mgr.requestIndex("get_data_device").?, &.{ .{ .new_id = 11 }, .{ .object = 3 } });
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 3, 11, comptime wlr_dev.eventIndex("selection").?));
+    try std.testing.expectEqual(@as(usize, 0), H.count(&sink, 3, 11, comptime wlr_dev.eventIndex("primary_selection").?));
+
+    // 3. Host sets own selection (text + image/png) with ZERO focused surfaces:
+    //    all data-control devices receive SRVOBJ + data_offer + offer* + selection!
+    sink.events.clearRetainingCapacity();
+    const srv0 = sink.srvobj_calls;
+    var pack: [128]u8 = undefined;
+    const png = "\x89PNG\r\n\x1a\n";
+    try comp.setOwnSelection(packOwnSelection(&pack, &.{ .{ "text/plain", "host-hi" }, .{ "image/png", png } }));
+    try std.testing.expectEqual(srv0 + 3, sink.srvobj_calls);
+    try std.testing.expectEqual(srvobj_kind_primary_offer, sink.srvobj_kind);
+    try std.testing.expectEqual(@as(u32, 0), sink.sel_conn);
+    try std.testing.expectEqual(selection_source_seat, sink.sel_source);
+
+    const ext_offer1 = H.lastU32(&sink, 1, 11, comptime ext_dev.eventIndex("selection").?).?;
+    const wlr_offer1 = H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("selection").?).?;
+    try std.testing.expect(ext_offer1 >= objects.server_id_base);
+    try std.testing.expect(wlr_offer1 >= objects.server_id_base);
+    try std.testing.expectEqual(@as(usize, 2), H.count(&sink, 1, ext_offer1, comptime ext_off.eventIndex("offer").?));
+    try std.testing.expectEqual(@as(usize, 2), H.count(&sink, 2, wlr_offer1, comptime wlr_off.eventIndex("offer").?));
+
+    // wl-paste reads image/png from host own selection without focus
+    comp.onPipeReceive(1, wire.encodeMessage(&buf, ext_offer1, comptime ext_off.requestIndex("receive").?, &.{ .{ .string = "image/png" }, .fd }), 41);
+    try std.testing.expectEqual(@as(u32, 1), sink.fdmsg_conn);
+    try std.testing.expectEqual(@intFromEnum(stream.FdMsgKind.own_pipe), sink.fdmsg_kind);
+    const own_reply = try stream.OwnPipe.decode(sink.fdmsg_aux[0..sink.fdmsg_aux_len]);
+    try std.testing.expectEqual(@as(u32, 41), own_reply.token);
+    try std.testing.expectEqualStrings(png, own_reply.bytes);
+
+    // 4. Conn 2 (zwlr_data_control v2) sets clipboard with NO focused surface:
+    //    embedder notified with selection_source_data_control; conn 1 (ext) gets
+    //    offer; conn 4 (regular wl_data_device, focused) gets offer; host reads it.
+    try wmBaseToplevel(&comp, 4); // opens conn 4 (regular GUI client)
+    try H.send(&comp, &buf, 4, 2, 0, &.{ .{ .uint = 4 }, .{ .new_id_dynamic = .{ .interface = "wl_seat", .version = 5, .id = 20 } } });
+    try H.send(&comp, &buf, 4, 20, 1, &.{.{ .new_id = 21 }}); // get_keyboard
+    try H.send(&comp, &buf, 4, 2, 0, &.{ .{ .uint = 7 }, .{ .new_id_dynamic = .{ .interface = "wl_data_device_manager", .version = 3, .id = 22 } } });
+    try H.send(&comp, &buf, 4, 22, comptime ddm.requestIndex("get_data_device").?, &.{ .{ .new_id = 23 }, .{ .object = 20 } });
+    try H.send(&comp, &buf, 4, 2, 0, &.{ .{ .uint = 13 }, .{ .new_id_dynamic = .{ .interface = "zwp_primary_selection_device_manager_v1", .version = 1, .id = 24 } } });
+    try H.send(&comp, &buf, 4, 24, 1, &.{ .{ .new_id = 25 }, .{ .object = 20 } }); // primary get_device
+
+    // Still NO focused surface when conn 2 calls set_selection!
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 2, 10, comptime wlr_mgr.requestIndex("create_data_source").?, &.{.{ .new_id = 20 }});
+    try H.send(&comp, &buf, 2, 20, comptime wlr_src.requestIndex("offer").?, &.{.{ .string = "text/plain" }});
+    try H.send(&comp, &buf, 2, 20, comptime wlr_src.requestIndex("offer").?, &.{.{ .string = "image/png" }});
+    try H.send(&comp, &buf, 2, 11, comptime wlr_dev.requestIndex("set_selection").?, &.{.{ .object = 20 }});
+    try std.testing.expectEqual(@as(u32, 2), sink.sel_conn);
+    try std.testing.expectEqual(selection_source_data_control, sink.sel_source);
+    try std.testing.expectEqualStrings("text/plain,image/png", sink.sel_mimes[0..sink.sel_mimes_len]);
+
+    // Conn 1 (ext data-control, unfocused) received it immediately and can read it
+    const ext_offer2 = H.lastU32(&sink, 1, 11, comptime ext_dev.eventIndex("selection").?).?;
+    try std.testing.expect(ext_offer2 >= objects.server_id_base);
+    comp.onPipeReceive(1, wire.encodeMessage(&buf, ext_offer2, comptime ext_off.requestIndex("receive").?, &.{ .{ .string = "text/plain" }, .fd }), 42);
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_conn);
+    try std.testing.expectEqual(@as(u32, 3), sink.fdmsg_kind);
+    const send_hdr = try wire.Header.parse(sink.fdmsg_bytes[0..sink.fdmsg_len]);
+    try std.testing.expectEqual(@as(u32, 20), send_hdr.object_id);
+    try std.testing.expectEqual(comptime wlr_src.eventIndex("send").?, send_hdr.opcode);
+
+    // Embedder readSelection() sends FDMSG pipe_read with zwlr_data_control_source_v1.send (opcode 0)
+    try std.testing.expect(comp.readSelection("image/png", 99, 4096));
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_conn);
+    try std.testing.expectEqual(@intFromEnum(stream.FdMsgKind.pipe_read), sink.fdmsg_kind);
+    const pr_hdr = try wire.Header.parse(sink.fdmsg_bytes[0..sink.fdmsg_len]);
+    try std.testing.expectEqual(@as(u32, 20), pr_hdr.object_id);
+    try std.testing.expectEqual(comptime wlr_src.eventIndex("send").?, pr_hdr.opcode);
+
+    // Regular GUI client (conn 4) gets it on keyboardEnter and pastes via wl_data_offer.receive
+    sink.events.clearRetainingCapacity();
+    comp.keyboardEnter(4, 6);
+    const seat_offer = H.lastU32(&sink, 4, 23, comptime dd.eventIndex("selection").?).?;
+    try std.testing.expect(seat_offer >= objects.server_id_base);
+    comp.onPipeReceive(4, wire.encodeMessage(&buf, seat_offer, comptime do.requestIndex("receive").?, &.{ .{ .string = "text/plain" }, .fd }), 43);
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_conn);
+    const send_hdr2 = try wire.Header.parse(sink.fdmsg_bytes[0..sink.fdmsg_len]);
+    try std.testing.expectEqual(@as(u32, 20), send_hdr2.object_id);
+    try std.testing.expectEqual(comptime wlr_src.eventIndex("send").?, send_hdr2.opcode);
+
+    // 5. Primary selection via ext_data_control (conn 1, unfocused):
+    //    conn 4 (focused primary device) and conn 2 (wlr v2) get it; conn 3 (wlr v1) does NOT!
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 1, 10, comptime ext_mgr.requestIndex("create_data_source").?, &.{.{ .new_id = 30 }});
+    try H.send(&comp, &buf, 1, 30, comptime ext_src.requestIndex("offer").?, &.{.{ .string = "text/plain" }});
+    try H.send(&comp, &buf, 1, 11, comptime ext_dev.requestIndex("set_primary_selection").?, &.{.{ .object = 30 }});
+    const wlr_prim_offer = H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("primary_selection").?).?;
+    const seat_prim_offer = H.lastU32(&sink, 4, 25, comptime pdev.eventIndex("selection").?).?;
+    try std.testing.expect(wlr_prim_offer >= objects.server_id_base);
+    try std.testing.expect(seat_prim_offer >= objects.server_id_base);
+    try std.testing.expectEqual(@as(usize, 0), H.count(&sink, 3, 11, comptime wlr_dev.eventIndex("primary_selection").?));
+    // Conn 4 receives primary selection from conn 1's ext_data_control_source_v1 (opcode 0)
+    comp.onPipeReceive(4, wire.encodeMessage(&buf, seat_prim_offer, comptime poff.requestIndex("receive").?, &.{ .{ .string = "text/plain" }, .fd }), 44);
+    try std.testing.expectEqual(@as(u32, 1), sink.fdmsg_conn);
+    const prim_hdr = try wire.Header.parse(sink.fdmsg_bytes[0..sink.fdmsg_len]);
+    try std.testing.expectEqual(@as(u32, 30), prim_hdr.object_id);
+    try std.testing.expectEqual(comptime ext_src.eventIndex("send").?, prim_hdr.opcode);
+
+    // 6. Regular wl_data_device replaces conn 2's data-control clipboard:
+    //    conn 2's zwlr_data_control_source_v1 gets cancelled (opcode 1),
+    //    embedder gets selection_source_seat, conn 1 (unfocused) gets new offer routing to wl_data_source.send (opcode 1)!
+    sink.events.clearRetainingCapacity();
+    const enter_serial = comp.conns.get(4).?.serial;
+    try H.send(&comp, &buf, 4, 22, comptime ddm.requestIndex("create_data_source").?, &.{.{ .new_id = 40 }});
+    try H.send(&comp, &buf, 4, 40, comptime ds.requestIndex("offer").?, &.{.{ .string = "text/plain" }});
+    try H.send(&comp, &buf, 4, 23, comptime dd.requestIndex("set_selection").?, &.{ .{ .object = 40 }, .{ .uint = enter_serial } });
+    try std.testing.expectEqual(@as(usize, 1), H.count(&sink, 2, 20, comptime wlr_src.eventIndex("cancelled").?));
+    try std.testing.expectEqual(@as(u32, 4), sink.sel_conn);
+    try std.testing.expectEqual(selection_source_seat, sink.sel_source);
+    const ext_offer3 = H.lastU32(&sink, 1, 11, comptime ext_dev.eventIndex("selection").?).?;
+    comp.onPipeReceive(1, wire.encodeMessage(&buf, ext_offer3, comptime ext_off.requestIndex("receive").?, &.{ .{ .string = "text/plain" }, .fd }), 45);
+    try std.testing.expectEqual(@as(u32, 4), sink.fdmsg_conn);
+    const seat_send_hdr = try wire.Header.parse(sink.fdmsg_bytes[0..sink.fdmsg_len]);
+    try std.testing.expectEqual(@as(u32, 40), seat_send_hdr.object_id);
+    try std.testing.expectEqual(comptime ds.eventIndex("send").?, seat_send_hdr.opcode);
+
+    // 7. Data-control clear (set_selection(null)) cancels wl_data_source (opcode 2),
+    //    reports (conn 1, empty, selection_source_data_control), broadcasts NULL
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 1, 11, comptime ext_dev.requestIndex("set_selection").?, &.{.{ .object = 0 }});
+    try std.testing.expectEqual(@as(usize, 1), H.count(&sink, 4, 40, comptime ds.eventIndex("cancelled").?));
+    try std.testing.expectEqual(@as(u32, 1), sink.sel_conn);
+    try std.testing.expectEqual(@as(usize, 0), sink.sel_mimes_len);
+    try std.testing.expectEqual(selection_source_data_control, sink.sel_source);
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 4, 23, comptime dd.eventIndex("selection").?));
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("selection").?));
+
+    // 8. Client disconnect while owning clipboard clears selection and drops stale pipe receives (EOF)
+    try H.send(&comp, &buf, 1, 10, comptime ext_mgr.requestIndex("create_data_source").?, &.{.{ .new_id = 31 }});
+    try H.send(&comp, &buf, 1, 31, comptime ext_src.requestIndex("offer").?, &.{.{ .string = "text/plain" }});
+    try H.send(&comp, &buf, 1, 11, comptime ext_dev.requestIndex("set_selection").?, &.{.{ .object = 31 }});
+    const wlr_offer_stale = H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("selection").?).?;
+    sink.events.clearRetainingCapacity();
+    comp.connClose(1);
+    try std.testing.expectEqual(@as(u32, 0), sink.sel_conn);
+    try std.testing.expectEqual(@as(usize, 0), sink.sel_mimes_len);
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("selection").?));
+    try std.testing.expectEqual(@as(?u32, 0), H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("primary_selection").?));
+    // Receiving on the stale offer yields dropPipe (empty wire_bytes → EOF)
+    comp.onPipeReceive(2, wire.encodeMessage(&buf, wlr_offer_stale, comptime wlr_off.requestIndex("receive").?, &.{ .{ .string = "text/plain" }, .fd }), 46);
+    try std.testing.expectEqual(@as(u32, 2), sink.fdmsg_conn);
+    try std.testing.expectEqual(@as(usize, 0), sink.fdmsg_len);
+
+    // 9. Protocol errors: offer-after-set (invalid_offer=1) and source reuse (used_source=1)
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 2, 20, comptime wlr_src.requestIndex("offer").?, &.{.{ .string = "text/html" }});
+    var saw_invalid_offer = false;
+    for (sink.events.items) |ev| {
+        if (ev.conn_id == 2 and ev.object_id == 1 and ev.opcode == 0) {
+            var vals: [wire.max_args]wire.Value = undefined;
+            const a = try wire.decodeArgs(ev.bytes[wire.header_size..ev.len], &.{ .object, .uint, .string }, &vals);
+            if (a[0].object == 20 and a[1].uint == dc_err_invalid_offer) saw_invalid_offer = true;
+        }
+    }
+    try std.testing.expect(saw_invalid_offer);
+
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 2, 11, comptime wlr_dev.requestIndex("set_selection").?, &.{.{ .object = 20 }});
+    var saw_used_source = false;
+    for (sink.events.items) |ev| {
+        if (ev.conn_id == 2 and ev.object_id == 1 and ev.opcode == 0) {
+            var vals: [wire.max_args]wire.Value = undefined;
+            const a = try wire.decodeArgs(ev.bytes[wire.header_size..ev.len], &.{ .object, .uint, .string }, &vals);
+            if (a[0].object == 11 and a[1].uint == dc_err_used_source) saw_used_source = true;
+        }
+    }
+    try std.testing.expect(saw_used_source);
+
+    // 10. Regular primary source → data-control receive routes to zwp_primary_selection_source_v1.send
+    try H.send(&comp, &buf, 4, 24, 0, &.{.{ .new_id = 41 }}); // create_source
+    try H.send(&comp, &buf, 4, 41, 0, &.{.{ .string = "text/plain" }}); // offer
+    sink.events.clearRetainingCapacity();
+    try H.send(&comp, &buf, 4, 25, 0, &.{ .{ .object = 41 }, .{ .uint = enter_serial } });
+    const wlr_prim2 = H.lastU32(&sink, 2, 11, comptime wlr_dev.eventIndex("primary_selection").?).?;
+    comp.onPipeReceive(2, wire.encodeMessage(&buf, wlr_prim2, comptime wlr_off.requestIndex("receive").?, &.{ .{ .string = "text/plain" }, .fd }), 47);
+    try std.testing.expectEqual(@as(u32, 4), sink.fdmsg_conn);
+    const ps_hdr = try wire.Header.parse(sink.fdmsg_bytes[0..sink.fdmsg_len]);
+    try std.testing.expectEqual(@as(u32, 41), ps_hdr.object_id);
+    try std.testing.expectEqual(comptime psrc.eventIndex("send").?, ps_hdr.opcode);
+
+    // 11. Device destroy stops delivery
+    try H.send(&comp, &buf, 2, 11, comptime wlr_dev.requestIndex("destroy").?, &.{});
+    try std.testing.expectEqual(@as(u8, 0), comp.conns.get(2).?.wlr_dc_devices.len);
 }

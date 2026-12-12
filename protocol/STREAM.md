@@ -419,20 +419,24 @@ a slot for 5 s, never a thread or a copy.
 u8  type = 0x06
 u32 conn_id
 u32 object_id      ← a server-allocated id (≥ 0xff000000)
-u32 kind           ← 1 = zwp_primary_selection_offer_v1
+u32 kind           ← 1 = opcode-0 receive offer (zwp_primary_selection_offer_v1,
+                         ext_data_control_offer_v1, zwlr_data_control_offer_v1)
 ```
 
 The browser allocates server-side offer ids from one contiguous counter shared
-by `wl_data_offer` and `zwp_primary_selection_offer_v1` (libwayland requires
-dense server ids, so the type can't live in the id value). This frame tells the
-server the type of an id so its `receive` interception (FDMSG kind 3, above)
-watches the right opcode. Only primary offers are announced — an unregistered
-server id defaults to `wl_data_offer`, keeping the clipboard/dnd path byte-for-
-byte unchanged. The browser emits it in the same burst as (just before) the
-`data_offer` event that introduces the offer, so the server records the type
-before the app can send `receive`. The server drops a registration when the
-app destroys that offer, a conn's registrations when the conn closes, and
-ignores one for a conn that is already gone.
+by `wl_data_offer`, `zwp_primary_selection_offer_v1`,
+`ext_data_control_offer_v1`, and `zwlr_data_control_offer_v1` (libwayland
+requires dense server ids, so the type can't live in the id value). This frame
+tells the server the type of an id so its `receive` interception (FDMSG kind 3,
+above) watches the right opcode. Kind 1 marks offers whose `receive` is opcode
+0 and `destroy` is opcode 1 (`zwp_primary_selection_offer_v1`,
+`ext_data_control_offer_v1`, `zwlr_data_control_offer_v1`) — an unregistered
+server id defaults to `wl_data_offer` (`receive` opcode 1), keeping the
+clipboard/dnd path byte-for-byte unchanged. The browser emits it in the same
+burst as (just before) the `data_offer` event that introduces the offer, so the
+server records the type before the app can send `receive`. The server drops a
+registration when the app destroys that offer, a conn's registrations when the
+conn closes, and ignores one for a conn that is already gone.
 
 ### 0x07 BUFFER_LZ — LZ4-compressed shm pixel data, server→browser only (copy backend)
 
@@ -1352,7 +1356,7 @@ u8  args[len]
 | 7 | text_input | u32 conn, u32 active, i32 x, i32 y, i32 w, i32 h |
 | 8 | input_region | u32 conn, u32 surface, u32 infinite, u32 n, n × { i32 x, y, w, h } |
 | 9 | pointer_lock | u32 conn, u32 surface |
-| 10 | selection | u32 conn, bytes mimes (NUL-separated) |
+| 10 | selection | u32 conn, bytes mimes (NUL-separated), u32 source (optional; 1 = data-control, 0 or absent = seat `wl_data_device` / own / disconnect) |
 | 11 | selection_data | u32 read_id, u32 status, bytes data |
 | 12 | keyboard_locks_state | u32 locks (what wland_keyboard_locks_state returns; sent when it changes) |
 | 13 | synced | — (the scene replay that answered init is complete) |

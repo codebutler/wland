@@ -927,7 +927,9 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
 
     // Server-allocated ids are not in the request-side object map. They are one
     // contiguous space (objects.zig) shared by wl_data_offer (default) and
-    // zwp_primary_selection_offer_v1 (flagged via SRVOBJ into primary_offers).
+    // opcode-0-receive offers (zwp_primary_selection_offer_v1,
+    // ext_data_control_offer_v1, zwlr_data_control_offer_v1 — all flagged via
+    // SRVOBJ kind 1 into primary_offers, sharing receive=0 / destroy=1).
     // Both carry an fd-bearing `receive` we must intercept (park the pipe
     // write-end fd) — but at DIFFERENT opcodes, so pick by the offer's type.
     // Everything else on these ids (e.g. destroy) forwards as plain WIRE.
@@ -937,6 +939,14 @@ fn handleAppMessage(conn: *AppConn, header: wire.Header, msg_bytes: []const u8) 
         const is_primary = relay.primary_offers.contains(srvObjKey(conn.conn_id, header.object_id));
         relay.mutex.unlock(relay.io);
         const primary = comptime core.protocol.find("zwp_primary_selection_offer_v1").?;
+        comptime {
+            const ext_dc = core.protocol.find("ext_data_control_offer_v1").?;
+            const wlr_dc = core.protocol.find("zwlr_data_control_offer_v1").?;
+            std.debug.assert(ext_dc.requestIndex("receive").? == primary.requestIndex("receive").?);
+            std.debug.assert(ext_dc.requestIndex("destroy").? == primary.requestIndex("destroy").?);
+            std.debug.assert(wlr_dc.requestIndex("receive").? == primary.requestIndex("receive").?);
+            std.debug.assert(wlr_dc.requestIndex("destroy").? == primary.requestIndex("destroy").?);
+        }
         const receive_op = if (is_primary)
             comptime primary.requestIndex("receive").?
         else

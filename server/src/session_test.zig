@@ -1022,3 +1022,49 @@ test "session: set_gpu_source is a bitmask — bit 0 says virtgpu; bit 1 (extern
         try std.testing.expect(!rig.session.comp.externalOffered());
     }
 }
+
+test "session: data-control selection sets source flag 1 in EVENT selection and replays it to a reconnecting viewer" {
+    const gpa = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.start(gpa);
+    defer rig.stop();
+
+    const a = try rig.viewer();
+    try a.init();
+    try rig.synced(a);
+
+    // Connect a data-control client with NO surface and NO focus
+    const c = try rig.connect();
+    const reg = c.newId();
+    try c.send(1, comptime op("wl_display", .request, "get_registry"), &.{.{ .new_id = reg }});
+    try rig.roundtrip(c);
+    const seat = try bind(c, reg, "wl_seat", 5);
+    const mgr = try bind(c, reg, "ext_data_control_manager_v1", 1);
+    const dev = c.newId();
+    try c.send(mgr, comptime op("ext_data_control_manager_v1", .request, "get_data_device"), &.{ .{ .new_id = dev }, .{ .object = seat } });
+    const src = c.newId();
+    try c.send(mgr, comptime op("ext_data_control_manager_v1", .request, "create_data_source"), &.{.{ .new_id = src }});
+    try c.send(src, comptime op("ext_data_control_source_v1", .request, "offer"), &.{.{ .string = "text/plain" }});
+    const mark = a.frames.items.len;
+    try c.send(dev, comptime op("ext_data_control_device_v1", .request, "set_selection"), &.{.{ .object = src }});
+    try rig.roundtrip(c);
+
+    const Wait = struct { v: *Viewer, from: usize };
+    try rig.until(Wait{ .v = a, .from = mark }, struct {
+        fn pred(x: Wait) bool {
+            return x.v.findEvent(x.from, .selection) != null;
+        }
+    }.pred);
+    const args1 = a.frames.items[a.findEvent(mark, .selection).?].parse().event.args;
+    // conn=1, mimes="text/plain" (len 10), source=1 (data-control)
+    try std.testing.expectEqualSlices(u8, &(le(1) ++ le(10) ++ "text/plain".* ++ le(1)), args1);
+
+    // Reconnect a second viewer: scene replay carries the same selection + data-control flag
+    a.close();
+    const b = try rig.viewer();
+    try b.init();
+    try rig.synced(b);
+    const sel_idx = b.findEvent(0, .selection) orelse return error.NoSelection;
+    const args2 = b.frames.items[sel_idx].parse().event.args;
+    try std.testing.expectEqualSlices(u8, &(le(1) ++ le(10) ++ "text/plain".* ++ le(1)), args2);
+}

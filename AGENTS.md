@@ -99,8 +99,11 @@ any of them (update this list when it does).
   ('pointer-lock') and reports grant/loss — `locked` goes out on the
   browser's grant, never before. The implicit grab is pointer capture.
 - WIRE frames hold whole messages; frame order within a link message matters.
-- Server-allocated ids are one dense space; primary offers are typed via SRVOBJ,
-  dmabuf `create` wl_buffers named to the relay by DMABUF_CREATED.
+- Server-allocated ids are one dense space; primary and data-control offers
+  (`zwp_primary_selection_offer_v1`, `ext_data_control_offer_v1`,
+  `zwlr_data_control_offer_v1` — all `receive` opcode 0, `destroy` opcode 1)
+  are typed via SRVOBJ kind 1; dmabuf `create` wl_buffers named to the relay by
+  DMABUF_CREATED.
 - linux-dmabuf is opt-in (`wlandr --dmabuf`): the relay's FEATURE frame, first
   on a link, is what makes the core advertise it; plane fds stay in the relay.
   With virtgpu a FEATURE dmabuf_kind goes first, and a core whose embedder
@@ -137,11 +140,15 @@ any of them (update this list when it does).
   (wlandr) each payload once per link, FDMSG own_pipe — and the relay
   writes the app's pipe on its one capped writer thread), and the engine
   reads an app's selection through FDMSG pipe_read (the relay makes and
-  reads the pipe). Offered to the keyboard-focused client only, like any
-  selection; set or cleared (set_selection, primary too) only by the
-  keyboard-focused client, or one naming a recent input serial of its own
-  while no other client had input since; start_drag needs a pointer press
-  still held (not a touch down). In the page, a paste chord's keys wait for the browser's paste
+  reads the pipe). Seat `wl_data_device` selections are offered to the
+  keyboard-focused client only and set/cleared only by the keyboard-focused
+  client (or one naming a recent input serial of its own while no other client
+  had input since); data-control (`ext_data_control_manager_v1` v1 and
+  `zwlr_data_control_manager_v1` v2) offers and sets clipboard + primary
+  selection without focus and tags `'selection'` events / `engine.selection()`
+  with `dataControl: true` so embedders (and `clipboard.writePolicy`) can gate
+  host clipboard writes; start_drag needs a pointer press still held (not a
+  touch down). In the page, a paste chord's keys wait for the browser's paste
   event (input's `clipboard` hooks), so the app reads the new selection.
 - The embedder's own drag (an HTML drag over the page, `lib/dnd.ts`;
   `Engine.dragBegin`, core `beginOwnDrag`) is a `Drag` with `own` set and

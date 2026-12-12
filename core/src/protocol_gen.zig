@@ -473,9 +473,68 @@ pub const interfaces = [_]Interface{
         .{ .name = "create_buffer", .args = &.{ .new_id, .uint, .uint, .int, .int, .uint, .uint }, .new_id_interface = "wl_buffer", },
     }, .events = &.{
     } },
+    .{ .name = "ext_data_control_manager_v1", .version = 1, .requests = &.{
+        .{ .name = "create_data_source", .args = &.{ .new_id }, .new_id_interface = "ext_data_control_source_v1", },
+        .{ .name = "get_data_device", .args = &.{ .new_id, .object }, .new_id_interface = "ext_data_control_device_v1", },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+    } },
+    .{ .name = "ext_data_control_device_v1", .version = 1, .requests = &.{
+        .{ .name = "set_selection", .args = &.{ .object }, },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+        .{ .name = "set_primary_selection", .args = &.{ .object }, },
+    }, .events = &.{
+        .{ .name = "data_offer", .args = &.{ .new_id }, .new_id_interface = "ext_data_control_offer_v1", },
+        .{ .name = "selection", .args = &.{ .object }, },
+        .{ .name = "finished", .args = &.{  }, },
+        .{ .name = "primary_selection", .args = &.{ .object }, },
+    } },
+    .{ .name = "ext_data_control_source_v1", .version = 1, .requests = &.{
+        .{ .name = "offer", .args = &.{ .string }, },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "send", .args = &.{ .string, .fd }, },
+        .{ .name = "cancelled", .args = &.{  }, },
+    } },
+    .{ .name = "ext_data_control_offer_v1", .version = 1, .requests = &.{
+        .{ .name = "receive", .args = &.{ .string, .fd }, },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "offer", .args = &.{ .string }, },
+    } },
+    .{ .name = "zwlr_data_control_manager_v1", .version = 2, .requests = &.{
+        .{ .name = "create_data_source", .args = &.{ .new_id }, .new_id_interface = "zwlr_data_control_source_v1", },
+        .{ .name = "get_data_device", .args = &.{ .new_id, .object }, .new_id_interface = "zwlr_data_control_device_v1", },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+    } },
+    .{ .name = "zwlr_data_control_device_v1", .version = 2, .requests = &.{
+        .{ .name = "set_selection", .args = &.{ .object }, },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+        .{ .name = "set_primary_selection", .args = &.{ .object }, },
+    }, .events = &.{
+        .{ .name = "data_offer", .args = &.{ .new_id }, .new_id_interface = "zwlr_data_control_offer_v1", },
+        .{ .name = "selection", .args = &.{ .object }, },
+        .{ .name = "finished", .args = &.{  }, },
+        .{ .name = "primary_selection", .args = &.{ .object }, },
+    } },
+    .{ .name = "zwlr_data_control_source_v1", .version = 1, .requests = &.{
+        .{ .name = "offer", .args = &.{ .string }, },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "send", .args = &.{ .string, .fd }, },
+        .{ .name = "cancelled", .args = &.{  }, },
+    } },
+    .{ .name = "zwlr_data_control_offer_v1", .version = 1, .requests = &.{
+        .{ .name = "receive", .args = &.{ .string, .fd }, },
+        .{ .name = "destroy", .args = &.{  }, .destructor = true, },
+    }, .events = &.{
+        .{ .name = "offer", .args = &.{ .string }, },
+    } },
 };
 
 pub fn find(name: []const u8) ?*const Interface {
+    @setEvalBranchQuota(10_000);
     for (&interfaces) |*iface| {
         if (std.mem.eql(u8, iface.name, name)) return iface;
     }

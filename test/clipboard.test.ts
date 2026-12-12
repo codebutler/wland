@@ -12,7 +12,7 @@ import { installFakeDom } from './fake-dom.ts';
 import { createEngine, NO_SELECTION_BRIDGE, readSelectionText, setSelectionText, TEXT_MIMES, type Engine, type Link, type LinkCallbacks } from '../lib/engine.ts';
 import { createView } from '../lib/view.ts';
 import { createInput } from '../lib/input.ts';
-import { createClipboardBridge } from '../lib/clipboard.ts';
+import { createClipboardBridge, type ClipboardWritePolicy } from '../lib/clipboard.ts';
 import { createWland } from '../lib/client.ts';
 
 const wasm = await readFile(new URL('../lib/wland.wasm', import.meta.url));
@@ -336,7 +336,7 @@ function fakeEngine(appText: Record<number, string> = {}, recordLocks = false) {
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
 function pageSetup(appText: Record<number, string> = {}, permission: string | 'throws' = 'prompt',
-  opts: { platform?: string; recordLocks?: boolean; clipboard?: boolean } = {}) {
+  opts: { platform?: string; recordLocks?: boolean; clipboard?: boolean; writePolicy?: ClipboardWritePolicy } = {}) {
   const dom = installFakeDom();
   const nav = fakeNavigator(permission);
   const g = globalThis.navigator as any;
@@ -345,7 +345,7 @@ function pageSetup(appText: Record<number, string> = {}, permission: string | 't
   const fe = fakeEngine(appText, opts.recordLocks);
   const view = createView({ container, webgl: 'never' });
   const logs: string[] = [];
-  const bridge = createClipboardBridge({ engine: fe.engine, container, log: (l) => logs.push(l) });
+  const bridge = createClipboardBridge({ engine: fe.engine, container, log: (l) => logs.push(l), writePolicy: opts.writePolicy });
   const input = createInput({ engine: fe.engine, view, container, clipboard: opts.clipboard === false ? undefined : bridge.hooks });
   const sink = container.children.find((c: any) => c.contentEditable === 'true');
   input.focus(3, 6);
@@ -356,9 +356,9 @@ function pageSetup(appText: Record<number, string> = {}, permission: string | 't
     return ev;
   };
   // the app at conn `conn` set the clipboard to `mimes`
-  const appCopies = (conn: number, mimes = ['text/plain;charset=utf-8']) => {
+  const appCopies = (conn: number, mimes = ['text/plain;charset=utf-8'], dataControl = false) => {
     fe.setApp(conn, mimes);
-    bridge.handle({ type: 'selection', conn, mimes });
+    bridge.handle(dataControl ? { type: 'selection', conn, mimes, dataControl: true } : { type: 'selection', conn, mimes });
   };
   // `types`: what the page clipboard holds (default: text/plain when there is text)
   const paste = (text: string, types: string[] = text ? ['text/plain'] : []) => {
@@ -1198,4 +1198,196 @@ test('input (Apple): no key stays down in the app whatever macOS delivers — re
     assert.deepEqual(keys(), ['+125', '-125', 'keyboardLeave', 'keyboardEnter', '+126', '-126', ...chordV, '+126', '-126']);
     assert.deepEqual(held(), []);
   } finally { t.done(); }
+});
+
+test('engine: data-control (ext & zwlr) works without focus — selection events carry dataControl: true, readSelection reads text and image/png, host setSelection reaches unfocused data-control clients, and disconnect clears cleanly', async () => {
+  const link = scriptedLink();
+  const events: any[] = [];
+  const engine = await createEngine({ wasm, link, onEvent: (ev) => { if (ev.type !== 'log') events.push(ev); } });
+  engine.start();
+  link.cb!.onOpen();
+  const C_WLR = 21, C_EXT = 22;
+  link.cb!.onMessage(pack(selectionCache(), connOpen(C_WLR), wireFrame(C_WLR, msg(1, 1, 2))));
+  const g = globals(link.sent);
+  assert.ok(g.ext_data_control_manager_v1, 'ext_data_control_manager_v1 advertised');
+  assert.ok(g.zwlr_data_control_manager_v1, 'zwlr_data_control_manager_v1 advertised');
+
+  // Bind zwlr_data_control_manager_v1 v2 on C_WLR and ext_data_control_manager_v1 v1 on C_EXT — NO surfaces, NO focus
+  link.cb!.onMessage(pack(
+    wireFrame(C_WLR, cat(
+      msg(2, 0, g.wl_seat, 'wl_seat', 5, 3),
+      msg(2, 0, g.zwlr_data_control_manager_v1, 'zwlr_data_control_manager_v1', 2, 10),
+      msg(10, 1, 11, 3), // get_data_device
+    )),
+    connOpen(C_EXT),
+    wireFrame(C_EXT, cat(
+      msg(1, 1, 2),
+      msg(2, 0, g.wl_seat, 'wl_seat', 5, 3),
+      msg(2, 0, g.ext_data_control_manager_v1, 'ext_data_control_manager_v1', 1, 10),
+      msg(10, 1, 11, 3), // get_data_device
+    )),
+  ));
+  link.sent.length = 0;
+  events.length = 0;
+
+  // 1. Host sets selection (text + binary image/png) with ZERO focused surfaces → both data-control devices receive it!
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  assert.equal(engine.setSelection({ 'text/plain': 'host', 'image/png': png }), true);
+  assert.deepEqual(events, [{ type: 'selection', conn: 0, mimes: ['text/plain', 'image/png'] }]);
+  assert.deepEqual(engine.selection(), { conn: 0, mimes: ['text/plain', 'image/png'] });
+  const hostOut = sentFrames(link.sent.splice(0)).filter((f) => f.type === 'wire') as Extract<Out, { type: 'wire' }>[];
+  const extOffer = u32At(hostOut.find((f) => f.conn === C_EXT && f.object === 11 && f.opcode === 1)!.body, 0);
+  assert.ok(extOffer >= 0xff000000);
+  // C_EXT receives image/png via opcode 0 (FDMSG pipe) → core answers with own_pipe holding exact PNG bytes
+  link.cb!.onMessage(pack(fdmsg(C_EXT, 3, msg(extOffer, 0, 'image/png'), u32s(77))));
+  const pngAns = sentFrames(link.sent.splice(0)).filter((f) => f.type === 'fdmsg') as Extract<Out, { type: 'fdmsg' }>[];
+  assert.equal(pngAns.length, 1);
+  assert.equal(pngAns[0].kind, 6);
+  assert.deepEqual(pngAns[0].aux.subarray(16), png);
+
+  // 2. C_WLR sets selection with NO focus → SelectionEvent & engine.selection() have dataControl: true;
+  //    C_EXT gets offer; engine.readSelection('image/png') emits FDMSG pipe_read with opcode 0 (zwlr_data_control_source_v1.send)
+  events.length = 0;
+  link.cb!.onMessage(pack(wireFrame(C_WLR, cat(
+    msg(10, 0, 20), // create_data_source
+    msg(20, 0, 'text/plain'),
+    msg(20, 0, 'image/png'),
+    msg(11, 0, 20), // set_selection
+  ))));
+  assert.deepEqual(events, [{ type: 'selection', conn: C_WLR, mimes: ['text/plain', 'image/png'], dataControl: true }]);
+  assert.deepEqual(engine.selection(), { conn: C_WLR, mimes: ['text/plain', 'image/png'], dataControl: true });
+  link.sent.length = 0;
+  const readPng = engine.readSelection('image/png');
+  const asks = sentFrames(link.sent.splice(0)).filter((f) => f.type === 'fdmsg') as Extract<Out, { type: 'fdmsg' }>[];
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0].conn, C_WLR);
+  assert.equal(asks[0].kind, 5);
+  assert.equal(u32At(asks[0].wire, 0), 20);
+  assert.equal(u32At(asks[0].wire, 4) & 0xffff, 0, 'zwlr_data_control_source_v1.send is opcode 0');
+  const rid = u32At(asks[0].aux, 0);
+  link.cb!.onMessage(pack(fdmsg(C_WLR, 5, new Uint8Array(0), cat(u32s(rid, 0), png))));
+  assert.deepEqual(await readPng, png);
+
+  // 3. C_EXT replaces selection → C_WLR source 20 receives cancelled (opcode 1)
+  events.length = 0;
+  link.cb!.onMessage(pack(wireFrame(C_EXT, cat(
+    msg(10, 0, 30), // create_data_source
+    msg(30, 0, 'text/plain'),
+    msg(11, 0, 30), // set_selection
+  ))));
+  assert.deepEqual(events, [{ type: 'selection', conn: C_EXT, mimes: ['text/plain'], dataControl: true }]);
+  const replOut = sentFrames(link.sent.splice(0)).filter((f) => f.type === 'wire') as Extract<Out, { type: 'wire' }>[];
+  assert.ok(replOut.some((f) => f.conn === C_WLR && f.object === 20 && f.opcode === 1), 'prior zwlr source cancelled (opcode 1)');
+
+  // 4. C_EXT disconnects → selection clears (conn 0, no dataControl)
+  events.length = 0;
+  link.cb!.onMessage(pack(frame(4, u32s(C_EXT)))); // CONN_CLOSE
+  assert.deepEqual(events, [{ type: 'selection', conn: 0, mimes: [] }, { type: 'disconnect', conn: C_EXT }]);
+  assert.deepEqual(engine.selection(), { conn: 0, mimes: [] });
+});
+
+test('clipboard bridge writePolicy: default focused bridges data-control only while inside; seat-only keeps data-control inside Wayland; custom predicate controls per-event bridging', async () => {
+  // 1. Default ('focused'): while focused + recent gesture, data-control writes page clipboard; while outside, deferred via verify (not written away)
+  {
+    const t = pageSetup({ 4: 'dc-inside', 5: 'dc-away' });
+    try {
+      t.sink.dispatch('keydown', t.keyEv('KeyA')); // recent gesture inside desktop
+      t.appCopies(4, ['text/plain;charset=utf-8'], true);
+      await settle();
+      assert.deepEqual(t.clip.writes, ['dc-inside'], 'default policy writes data-control while desktop is active');
+
+      // Leave the desktop: data-control copy while away must NOT touch page clipboard
+      (globalThis as any).window.dispatch('blur');
+      t.appCopies(5, ['text/plain;charset=utf-8'], true);
+      await settle();
+      assert.deepEqual(t.clip.writes, ['dc-inside'], 'away: page clipboard untouched');
+    } finally { t.done(); }
+  }
+
+  // 2. 'seat-only': regular wl_data_device writes to page clipboard, data-control copies & clears NEVER touch page clipboard (and skip readSelection!)
+  {
+    const t = pageSetup({ 4: 'from-gui', 5: 'from-wl-copy' }, 'prompt', { writePolicy: 'seat-only' });
+    try {
+      t.sink.dispatch('keydown', t.keyEv('KeyA'));
+      t.appCopies(4, ['text/plain;charset=utf-8'], false);
+      await settle();
+      assert.deepEqual(t.clip.writes, ['from-gui']);
+      const readsBefore = t.relay.reads;
+
+      // data-control copy: ignored for page clipboard, no readSelection roundtrip
+      t.appCopies(5, ['text/plain;charset=utf-8'], true);
+      await settle();
+      assert.deepEqual(t.clip.writes, ['from-gui'], 'seat-only: data-control did not overwrite page clipboard');
+      assert.equal(t.relay.reads, readsBefore, 'seat-only: did not read declined data-control selection');
+
+      // data-control explicit clear: ignored for page clipboard
+      t.bridge.handle({ type: 'selection', conn: 5, mimes: [], dataControl: true });
+      await settle();
+      assert.deepEqual(t.clip.writes, ['from-gui'], 'seat-only: data-control clear did not clear page clipboard');
+
+      // regular seat clear: still clears page clipboard when it holds the gui text
+      t.appCopies(4, ['text/plain;charset=utf-8'], false);
+      await settle();
+      t.bridge.handle({ type: 'selection', conn: 4, mimes: [] });
+      await settle();
+      assert.deepEqual(t.clip.writes, ['from-gui', '']);
+    } finally { t.done(); }
+  }
+
+  // 3. Custom predicate policy (e.g. embedder checks active-window state)
+  {
+    let activeLinuxWindow = false;
+    const seen: any[] = [];
+    const t = pageSetup({ 4: 'bg', 5: 'fg' }, 'prompt', {
+      writePolicy: (ev) => { seen.push(ev); return activeLinuxWindow; },
+    });
+    try {
+      t.sink.dispatch('keydown', t.keyEv('KeyA'));
+      t.appCopies(4, ['text/plain;charset=utf-8'], true);
+      await settle();
+      assert.deepEqual(t.clip.writes, [], 'predicate false: page clipboard untouched');
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].dataControl, true);
+
+      activeLinuxWindow = true;
+      t.appCopies(5, ['text/plain;charset=utf-8'], true);
+      await settle();
+      assert.deepEqual(t.clip.writes, ['fg'], 'predicate true: page clipboard updated');
+    } finally { t.done(); }
+  }
+});
+
+test('createWland passes clipboard.writePolicy through to the clipboard bridge', async () => {
+  const dom = installFakeDom();
+  const nav = fakeNavigator();
+  const link = scriptedLink();
+  const wl = await createWland({
+    container: dom.container(),
+    wasm,
+    link,
+    webgl: 'never',
+    clipboard: { writePolicy: 'seat-only' },
+  });
+  try {
+    link.cb!.onOpen();
+    link.cb!.onMessage(pack(selectionCache(), connOpen(9), wireFrame(9, msg(1, 1, 2))));
+    const g = globals(link.sent);
+    link.cb!.onMessage(pack(wireFrame(9, cat(
+      msg(2, 0, g.wl_seat, 'wl_seat', 5, 3),
+      msg(2, 0, g.ext_data_control_manager_v1, 'ext_data_control_manager_v1', 1, 10),
+      msg(10, 1, 11, 3),
+      msg(10, 0, 12),
+      msg(12, 0, 'text/plain;charset=utf-8'),
+      msg(11, 0, 12),
+    ))));
+    await settle();
+    assert.equal(wl.engine.selection().dataControl, true);
+    assert.deepEqual(nav.clip.writes, [], 'seat-only policy via createWland does not write data-control selection to page');
+    const pipeReads = sentFrames(link.sent).filter((f) => f.type === 'fdmsg' && f.kind === 5);
+    assert.equal(pipeReads.length, 0, 'seat-only policy did not issue pipe_read for data-control selection');
+  } finally {
+    wl.dispose();
+    nav.restore();
+    dom.uninstall();
+  }
 });
